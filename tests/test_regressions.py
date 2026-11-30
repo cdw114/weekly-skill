@@ -1,5 +1,7 @@
 """Regression tests for case outputs, deadlines, OCR fallback, and source-linked answers."""
 import json
+import os
+import re
 from contextlib import redirect_stdout
 from io import StringIO
 from pathlib import Path
@@ -19,7 +21,423 @@ import pdfparse as parser
 import run_case
 
 
+class DocumentStructureTests(unittest.TestCase):
+    def test_narrow_gutter_and_inline_figure_reference(self):
+        lines = [parser.Line("Continuous prose", (x, 40+i*12, x+210, 50+i*12), 10, "plain",
+                             False, False, 1) for i in range(20) for x in (40, 254)]
+        bands, columns = parser._column_regions(lines, 500, 700, 0, 700)
+        self.assertEqual(columns, 2)
+        self.assertTrue(any(cut is not None for _, _, _, cut in bands))
+        self.assertIsNone(parser.caption_match("Figure 2 (left panel) shows the measured data."))
+
+    def test_detached_damaged_equation_label_keeps_formula_crop_bounds(self):
+        formula = parser.Block("p1-b1", "equation", 1, (50, 100, 250, 130), text="ds² = f / r")
+        label = parser.Block("p1-b2", "small_text", 1, (320, 105, 360, 120), text="₍₂₋₂)")
+        parser.locate_numbered_equations([formula, label])
+        self.assertEqual(parser.EQ_TAG_RE.search(label.text)["tag"], "2.2")
+        self.assertEqual(label.meta["raw_label_text"], "₍₂₋₂)")
+        self.assertEqual(label.bbox[0], 50)
+        self.assertTrue(label.meta["requires_source_review"])
+
+    def test_numbered_children_keep_parent_after_intervening_heading(self):
+        blocks = [parser.Block("a", "heading", 1, (0, 10, 300, 20), text="5 Main", number="5", level=1),
+                  parser.Block("b", "heading", 1, (0, 30, 300, 40), text="5.1 First", number="5.1", level=2),
+                  parser.Block("c", "heading", 2, (0, 10, 300, 20), text="Running title", level=1),
+                  parser.Block("d", "heading", 2, (0, 50, 300, 60), text="5.2 Second", number="5.2", level=2)]
+        tree = parser.build_section_tree(blocks)
+        self.assertEqual([n["number"] for n in tree[0]["children"]], ["5.1", "5.2"])
+        self.assertEqual(blocks[-1].parent, "a")
+
+    @unittest.skipIf(parser.fitz is None, "requires PyMuPDF")
+    def test_stacked_outcomes_split_without_mixing_counts(self):
+        with parser.fitz.open() as pdf:
+            page = pdf.new_page()
+            for y, label, a, b in [(100, "Death or ventilation", "131 (20%)", "80 (13%)"),
+                                    (120, "Use of ventilation", "119 (18%)", "85 (14%)")]:
+                for x, text in [(50, label), (250, a), (350, b)]:
+                    page.insert_text((x, y), text, fontsize=10)
+            cells = [{"row": 0, "col": i, "rowspan": 1, "colspan": 1,
+                      "bbox": [x, 85, right, 124]} for i, (x, right) in enumerate([(45, 230), (245, 340), (345, 440)])]
+            grid, coords = parser.split_numeric_rows(page, [["merged", "131 119", "80 85"]], cells)
+            self.assertEqual(grid, [["Death or ventilation", "131 (20%)", "80 (13%)"],
+                                    ["Use of ventilation", "119 (18%)", "85 (14%)"]])
+            self.assertEqual({c["row"] for c in coords}, {0, 1})
+
+    def test_short_prose_reference_does_not_become_equation(self):
+        block = parser.Block("p1-b1", "paragraph", 1, (10, 10, 350, 22),
+                             text="The assumptions are described in equation (2.3)")
+        parser.locate_numbered_equations([block])
+        self.assertEqual(block.kind, "paragraph")
+
+    def test_ruled_numeric_alignment_preserves_column_labels(self):
+        lines = []
+        for y, row in [(20, ["Outcome", "Arm A", "Arm B"]),
+                       (40, ["First", "131", "80"]),
+                       (60, ["Second", "119", "85"]),
+                       (80, ["Third", "108", "83"])]:
+            for x, text in zip((10, 150, 250), row):
+                lines.append(parser.Line(text, (x,y,x+40,y+10), 10, "",False,False,1))
+        t = parser.ruled_numeric_table(lines, parser.fitz.Rect(0,0,310,100),1)
+        self.assertEqual(t["grid"], [["Outcome","Arm A","Arm B"],["First","131","80"],
+                                    ["Second","119","85"],["Third","108","83"]])
+        self.assertEqual(t["col_count"],3)
+
+    def test_embedded_font_suffixes_identify_numbered_headings(self):
+        self.assertEqual(parser._span_style({"font":"AdvOT9d60b855.B"}), (True, False))
+        bold, italic = parser._span_style({"font":"AdvOTb4af3d5d.I"})
+        line=parser.Line("6.1. Synthetic Source Models and Data",(10,10,250,20),10,"",bold,italic,1)
+        self.assertTrue(parser.section_line(line,10))
+
+    def test_numbered_inequality_is_detected_without_repairing_the_operator(self):
+        line = parser.Line("gN^>l. (2.4)",(10,10,200,24),13,"",False,False,1)
+        self.assertTrue(parser.is_equation_like(line))
+        b=parser.Block("p1-b1","paragraph",1,line.bbox,lines=[line],text=line.text)
+        parser.locate_numbered_equations([b])
+        self.assertEqual(b.kind,"equation")
+        self.assertIn("^>",b.text)
+        self.assertTrue(b.meta["requires_source_review"])
+
+    def test_keyword_labels_and_separators(self):
+        for text, expected in (
+            ("Index terms：polymer; metal", ["polymer", "metal"]),
+            ("关键词：高分子、玻璃化温度，流变学", ["高分子", "玻璃化温度", "流变学"]),
+            ("Keywords: 2,4-D; DSC, DMA", ["2,4-D", "DSC", "DMA"]),
+        ):
+            with self.subTest(text=text):
+                block = parser.Block("p1-b02", "keywords", 1, (5, 5, 80, 15), text=text)
+                self.assertEqual(parser.extract_doc_metadata([block])["keywords"], expected)
+
+    def test_mixed_language_question_matches_requested_table_and_model(self):
+        grid = [["Method", "Dev", "Test"], ["Alpha Base", "5.9", "4.1"], ["Alpha Large", "7.8", "6.3"]]
+        blocks, tables = [], []
+        for n in ("1", "2"):
+            bid = "p1-b0" + n
+            cells = [{"row": r, "col": c, "colspan": 1, "text": v, "bbox": [c*8, r*5, c*8+8, r*5+5]}
+                     for r, row in enumerate(grid) for c, v in enumerate(row)]
+            blocks.append({"id": bid, "page": 1, "type": "table", "text": "", "bbox": [0, 0, 24, 15]})
+            tables.append({"id": bid, "number": n, "cells": cells, "grid": grid})
+        q = "表2中 ALPHA_LARGE 的 Test 准确率是多少？"
+        a, = parser.answer_questions({"tables": tables, "blocks": blocks}, [q])
+        self.assertEqual(a["answer_block"], "p1-b02")
+        self.assertEqual(a["table_context"]["row_label"], "Alpha Large")
+        self.assertIn("Test: 6.3", a["answer"])
+        self.assertTrue(a["requires_verification"])
+
+    def test_numbered_subheading_without_bold_and_display_math(self):
+        heading = parser.Line("3.1 MNIST CLASSIFICATION", (60, 120, 245, 132), 10, "plain", False, False, 2)
+        prose = parser.Line("The activation function is xΦ(x), where Φ(x) is the Gaussian CDF.",
+                            (60, 200, 450, 212), 10, "plain", False, False, 2, meta={"display_math": True})
+        equation = parser.Line("y = α × x  (1)", (220, 250, 370, 261), 10, "plain", False, False, 2)
+        hf = {"top_texts": set(), "bottom_texts": set(), "top_limit": 0, "bottom_limit": 792}
+        self.assertEqual(parser.classify_line(heading, 10, 792, hf), "heading")
+        self.assertEqual(parser.classify_line(prose, 10, 792, hf), "body")
+        self.assertEqual(parser.classify_line(equation, 10, 792, hf), "equation")
+        label = parser.Line("0 50 100 150 200", (60, 680, 180, 690), 8, "plain", False, False, 2)
+        self.assertNotEqual(parser.classify_line(label, 10, 792, hf), "footnote")
+        self.assertIsNone(parser.caption_match("Figure 1 shows a rise in the measured signal."))
+
+    def test_above_threshold_empty_content_is_localized(self):
+        case = {"output_contract": {"required": ["authors"]}}
+        result = {"status": {"state": "success"},
+                  "result": {"document": {"title": "arXiv:1234.5678", "abstract": None, "reference_count": 0},
+                             "sections": [{"id": "p2-b01", "level": 1, "number": "3", "children": []}],
+                             "references": [{"id": "p3-b02", "page": 3, "text": "References"}],
+                             "figures": [{"page": 2, "figure_region": [0, 0, 100, 120]}],
+                             "footnotes": [{"id": "p2-b02", "page": 2, "bbox": [5, 5, 15, 15]}]},
+                  "evidence": {"pages": [{"page": 1}], "block_index": [
+                      {"id": "p1-b02", "page": 1, "type": "abstract_label", "text": "Abstract"},
+                      {"id": "p2-b05", "page": 2, "type": "paragraph", "text": "3.1 MNIST CLASSIFICATION"}]},
+                  "uncertainty": {}}
+        run_case.update_content_review(case, result)
+        self.assertEqual(result["status"]["state"], "partial")
+        diagnoses = {item["field"]: item for item in result["uncertainty"]["content_review"]}
+        self.assertEqual(set(diagnoses), {"document.title", "document.authors", "document.abstract",
+                                        "document.reference_count", "references", "sections", "footnotes"})
+        self.assertEqual(diagnoses["sections"]["block"], "p2-b05")
+        self.assertEqual(diagnoses["document.abstract"]["page"], 1)
+
+    def test_table_continuation_requires_more_than_matching_headers(self):
+        def table(page, index, number, caption):
+            return {"page": page, "table_index": index, "number": number, "caption": caption,
+                    "col_count": 2, "bbox": [54, 30, 460, 220], "cells": [{"text": "Temperature (K)"}]}
+
+        tables = [table(1, 0, "1", "Temperature"), table(2, 1, "2", "Temperature"),
+                  table(3, 2, "2", "Temperature (continued)")]
+        parser.table_continuations(tables)
+        self.assertNotIn("continued_from", tables[1])
+        self.assertEqual(tables[2]["continued_from"], 1)
+        self.assertEqual(tables[1]["continued_by"], 2)
+
+    def test_table_question_preserves_column_unit_and_cell_bbox(self):
+        grid = [["Method", "Temperature (K)"], ["Control", "290"], ["Anneal", "315"]]
+        cells = [{"row": row, "col": col, "rowspan": 1, "colspan": 1, "text": text,
+                  "bbox": [10 + 40 * col, 20 + 12 * row, 45 + 40 * col, 30 + 12 * row]}
+                 for row, values in enumerate(grid) for col, text in enumerate(values)]
+        table = {"id": "p1-b05", "number": "1", "caption": "Furnace calibration", "header_rows": 1,
+                 "cells": cells, "grid": grid}
+        block = {"id": table["id"], "type": "table", "page": 1, "bbox": [10, 20, 85, 60], "text": ""}
+        answer = parser.answer_questions({"tables": [table], "blocks": [block]},
+                                         ["What was the Anneal temperature in Table 1?"])[0]
+        self.assertEqual(answer["answer_block"], "p1-b05")
+        self.assertEqual(answer["table_context"]["row_label"], "Anneal")
+        self.assertEqual(answer["table_context"]["cells"][-1]["column"], "Temperature (K)")
+        self.assertEqual(answer["table_context"]["cells"][-1]["value"], "315")
+        self.assertTrue(answer["requires_verification"])
+
+    @unittest.skipIf(parser.fitz is None, "requires PyMuPDF")
+    def test_plot_strokes_do_not_supply_a_table_grid(self):
+        with parser.fitz.open() as pdf:
+            page = pdf.new_page()
+            page.draw_line((105, 70), (105, 190))
+            page.draw_line((105, 190), (470, 190))
+            caption = parser.Line("Figure 1: Signal measurements", (110, 215, 260, 228),
+                                  10, "plain", False, False, 1)
+            figures = parser.figure_regions(page, [caption])
+            self.assertEqual(figures[0][1], [105, 70, 470, 190])
+            spurious = {"bbox": [106, 75, 460, 180], "row_count": 2, "col_count": 2,
+                        "cells": [{"text": "0"}, {"text": "1"}, {"text": "2"}, {"text": "3"}]}
+            with patch.object(parser, "extract_tables", return_value=[spurious]):
+                tables, unresolved = parser.page_tables(page, 1, [caption], [], figures)
+            self.assertEqual((tables, unresolved), ([], []))
+
+    @unittest.skipIf(parser.fitz is None, "requires PyMuPDF")
+    def test_ocr_crop_coordinates_are_translated_back_to_page(self):
+        with parser.fitz.open() as pdf:
+            page = pdf.new_page()
+            local = parser.Line("315 K", (5, 8, 30, 22), 10, "ocr:tesseract", False, False, 1,
+                                meta={"ocr_conf": 0.95})
+            image = types.SimpleNamespace(width=100)
+            with patch.object(parser, "render_page", return_value=image), patch.object(
+                parser, "_run_tesseract_cli", return_value=[local]
+            ), patch("shutil.which", return_value=sys.executable):
+                lines, _ = parser.ocr_page(page, "tesseract", "eng", 144, clip=(40, 60, 140, 160))
+            self.assertEqual(lines[0].bbox, (45, 68, 70, 82))
+
+    @unittest.skipUnless(os.environ.get("WEEKLY_GELU_PDF"), "provide the original public GELU PDF")
+    def test_public_gelu_first_output_preserves_structure(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            pdf = Path(os.environ["WEEKLY_GELU_PDF"]).resolve(strict=True)
+            exit_code = run_case.main(["--pdf", str(pdf), "--case", str(root/"gelu-case.json"),
+                                       "--out", str(root/"output"), "--work", str(root/"work"), "--ocr", "off"])
+            self.assertEqual(exit_code, 0)
+            result = json.loads((root/"output"/"result.json").read_text(encoding="utf-8"))
+        document = result["result"]["document"]
+        self.assertEqual(document["title"].casefold(), "gaussian error linear units (gelus)")
+        self.assertIn("Dan Hendrycks", document["authors"])
+        self.assertIn("Kevin Gimpel", document["authors"])
+        self.assertIn("network activation function", document["abstract"])
+        self.assertIn("standard Gaussian cumulative distribution function", document["abstract"])
+        chapters = result["result"]["sections"]
+        chapters = next(ch["children"] for ch in chapters if ch["level"] == 0)
+        experiments = next(ch for ch in chapters if ch["number"] == "3")
+        self.assertEqual([ch["number"] for ch in experiments["children"]], ["3.1", "3.2", "3.3", "3.4", "3.5"])
+        tables = result["result"]["tables"]
+        self.assertEqual([(t["page"], t["number"], t["cols"]) for t in tables], [(9, "1", 3)])
+        self.assertIn("| Layer Type | # channels | x, y dimension |", tables[0]["markdown"])
+        self.assertIn("| raw RGB input | 3 | 32 |", tables[0]["markdown"])
+        self.assertTrue(all(re.search(r"[A-Za-z]{3,}", note["text"]) for note in result["result"]["footnotes"]))
+        references = result["result"]["references"]
+        self.assertGreater(len(references), 0)
+        self.assertEqual(document["reference_count"], len(references))
+        self.assertTrue(all(ref["text"].strip().casefold() != "references" for ref in references))
+
+    @unittest.skipUnless(os.environ.get("WEEKLY_GELU_PDF"), "provide the public GELU PDF")
+    def test_gelu_reproduction_questions_preserve_scope_and_formula_evidence(self):
+        queries = [
+            ("What is the exact GELU activation and its Gaussian mean and standard deviation?", "xΦ(x)", "σ = 1"),
+            ("What are the constants in the tanh and sigmoid approximations to GELU?", "0.044715", "1.702"),
+            ("What value of alpha does ELU use in Figure 1?", "α = 1", "Figure 1"),
+            ("What are the network depth, width, epochs, and batch size in MNIST classification?", "8-layer", "50 epochs"),
+            ("Which learning rates and number of runs are used in MNIST classification?", "10⁻⁵", "five runs"),
+            ("What is the number of input channels for raw RGB input in Table 1?", "# channels: 3", "raw RGB input"),
+        ]
+        with tempfile.TemporaryDirectory() as temp:
+            doc = parser.parse_document(os.environ["WEEKLY_GELU_PDF"], temp, ocr="off", quiet=True,
+                                        questions=[item[0] for item in queries])
+            exact = next(e for e in doc["equations"] if "erf(" in e["text"] and e["page"] == 2)
+            self.assertIn("erf(x/sqrt(2))", exact["text"])
+            self.assertIn("(1)/(2)", exact["text"])
+            self.assertGreater(len(exact["raw_fragments"]), 1)
+            self.assertTrue((Path(temp)/exact["source_crop"]).is_file())
+            approx_eq = next(e for e in doc["equations"] if "0.044715" in e["text"] and e["page"] == 2)
+            self.assertIn("sqrt(2/π)", approx_eq["text"])
+            self.assertIn("x³", approx_eq["text"])
+        self.assertEqual(len(doc["answers"]), len(queries))
+        for answer, (q, left, right) in zip(doc["answers"], queries):
+            with self.subTest(q=q):
+                self.assertIn(left, answer["answer"])
+                self.assertIn(right, answer["answer"])
+                self.assertTrue(answer["requires_verification"])
+        approx = doc["answers"][1]
+        self.assertNotIn("�", approx["answer"])
+        self.assertIn("sqrt(2/π)", approx["answer"])
+        self.assertGreaterEqual(sum(hit["type"] == "equation" for hit in approx["evidence"]), 2)
+        self.assertEqual(doc["figures"][0]["page"], 2)
+        self.assertIn("α = 1", doc["figures"][0]["caption"])
+        self.assertEqual(doc["answers"][5]["table_context"]["page"], 9)
+
+    @unittest.skipUnless(os.environ.get("WEEKLY_ATTENTION_PDF") and os.environ.get("WEEKLY_BERT_PDF"),
+                         "provide the original public Attention and BERT PDFs")
+    def test_public_papers_keep_author_rows_and_reading_order(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            for sample_name, env, author_names in (
+                ("attention", "WEEKLY_ATTENTION_PDF", ["Ashish Vaswani", "Llion Jones", "Illia Polosukhin"]),
+                ("bert", "WEEKLY_BERT_PDF", ["Jacob Devlin", "Ming-Wei Chang", "Kenton Lee", "Kristina Toutanova"]),
+            ):
+                with self.subTest(sample=sample_name):
+                    pdf = Path(os.environ[env]).resolve(strict=True)
+                    doc = parser.parse_document(str(pdf), str(root/sample_name), ocr="off", quiet=True)
+                    metadata = doc["document"]
+                    for author in author_names:
+                        self.assertIn(author, metadata["authors"])
+                    self.assertNotIn("@", metadata["authors"])
+                    if sample_name == "attention":
+                        self.assertTrue(metadata["abstract"].endswith("limited training data."))
+                        self.assertNotIn("Equal contribution", metadata["abstract"])
+                        table = next(t for t in doc["tables"] if t["number"] == "1")
+                        self.assertEqual((table["page"], table["col_count"]), (6, 4))
+                        self.assertTrue(all(t["page"] < 13 for t in doc["tables"]))
+                    else:
+                        self.assertTrue(metadata["abstract"].startswith("We introduce a new language representation"))
+                        self.assertNotIn("There are two existing strategies", metadata["abstract"])
+                        headings = [b["number"] for b in doc["blocks"] if b["type"] == "heading"]
+                        self.assertLess(headings.index("2.1"), headings.index("2.2"))
+                        self.assertLess(headings.index("3.2"), headings.index("4"))
+                        table = next(t for t in doc["tables"] if t["number"] == "1")
+                        self.assertEqual((table["page"], table["col_count"]), (6, 10))
+                        indexed = {t["number"]: t for t in doc["tables"]}
+                        for n, last in (("2", ["86.2", "92.2", "87.4", "93.2"]),
+                                        ("3", ["78.7", "81.9", "80.0", "83.1"])):
+                            t = indexed[n]
+                            self.assertEqual((t["page"], t["col_count"], t["header_rows"]), (7, 5, 2))
+                            self.assertEqual(t["grid"][1][1:], ["EM", "F1", "EM", "F1"])
+                            self.assertEqual(t["grid"][-1][1:], last)
+                            self.assertEqual([c["colspan"] for c in t["cells"] if c["row"] == 0], [1, 2, 2])
+                            self.assertIn("| System | Dev / EM | Dev / F1 | Test / EM | Test / F1 |", t["markdown"])
+                        self.assertRegex(indexed["3"]["html"], r"(?s)<td>SLQA\+ \(Single\)</td>\s+<td>-</td>\s+"
+                                                               r"<td></td>\s+<td>71\.4</td>\s+<td>74\.4</td>")
+                        self.assertFalse(any(b["type"] == "table_caption" and b["number"] == "6" and b["page"] == 8
+                                             for b in doc["blocks"]))
+                        answer, = parser.answer_questions(doc, ["表4中 BERT_LARGE 在 SWAG 上的 Test 准确率是多少？"])
+                        self.assertEqual(answer["answer_block"], indexed["4"]["id"])
+                        self.assertIn("Test: 86.3", answer["answer"])
+
+
 class OutputContractTests(unittest.TestCase):
+    @unittest.skipIf(parser.fitz is None, "requires PyMuPDF")
+    def test_reviewed_outline_and_pages_export_together(self):
+        import delivery
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            pdf = root/"paper.pdf"
+            with parser.fitz.open() as source:
+                page = source.new_page()
+                page.insert_text((60, 100), "1 Methods", fontsize=16)
+                page.insert_text((60, 140), "The observed value was 32 units in this experiment.", fontsize=11)
+                source.save(pdf)
+            out = root/"out"
+            doc = parser.parse_document(str(pdf), str(out), ocr="off", quiet=True)
+            heading = next(b for b in doc["blocks"] if b["type"] == "heading")
+            result = {"status": doc["status"], "result": {
+                "sections": [{"id": heading["id"], "title": "Verified methods", "number": "1",
+                              "level": 1, "page": 1, "children": [], "block_ids": []}],
+                "tables": [], "equations": doc["equations"]}}
+            delivery.synchronize(result, out)
+            self.assertIn("1 Verified methods", (out/"document.md").read_text(encoding="utf8"))
+            self.assertIn("1 Verified methods", (out/"pages/page_001.txt").read_text(encoding="utf8"))
+            self.assertNotIn("Verified methods", (out/"initial-document.md").read_text(encoding="utf8"))
+            self.assertEqual(delivery.errors(result, out), [])
+            (out/"pages/page_001.txt").write_text("stale", encoding="utf8")
+            self.assertTrue(delivery.errors(result, out))
+
+    def test_finalize_downgrades_stale_success_with_missing_requested_equation(self):
+        from argparse import Namespace
+        with tempfile.TemporaryDirectory() as temp:
+            result = {"case_id": "one", "status": {"state": "success","notes": [],
+                      "pages_total": 1, "pages_parsed": 1}, "result": {"questions": [], "equations": []},
+                      "uncertainty": {}, "evidence": {}}
+            run_case.write_result(temp, result)
+            args=Namespace(out=temp, finalize=True, case=str(Path(temp)/"case.json"),
+                           task=None, questions=None)
+            with redirect_stdout(StringIO()):
+                run_case._validate({"case_id":"one","required_equations":["2.1"]},args,True)
+            saved=json.loads((Path(temp)/"result.json").read_text(encoding="utf8"))
+            self.assertEqual(saved["status"]["state"],"partial")
+            self.assertTrue(saved["uncertainty"]["content_review"])
+
+    def test_delivery_hash_detects_changed_export_or_reviewed_body(self):
+        import delivery
+        result = {"result": {"sections": []}}
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            for name in ("document.json", "document.md"):
+                (root/name).write_text("Original", encoding="utf8")
+            import hashlib
+            result["delivery"] = {"body_sha256": hashlib.sha256(
+                json.dumps(result["result"], sort_keys=True, ensure_ascii=False).encode()).hexdigest(),
+                "files": {name: delivery.digest(root/name) for name in ("document.json", "document.md")}}
+            self.assertEqual(delivery.errors(result, temp), [])
+            (root/"document.md").write_text("Outdated", encoding="utf8")
+            result["result"]["sections"].append({"title": "Reviewed"})
+            self.assertEqual(len(delivery.errors(result, temp)), 2)
+
+    def test_finalize_keeps_multiple_reviewed_sources_and_checks_numbered_targets(self):
+        first = {"id": "p1-b01", "page": 1, "bbox": [1, 2, 3, 4], "text": "Calibration protocol"}
+        second = {"id": "p2-b01", "page": 2, "bbox": [1, 2, 3, 4], "text": "Recorded value 21 K"}
+        q = {"question": "What does Table 2 report?", "answer": "21 K", "status": "verified",
+             "answer_block": first["id"], "supporting_blocks": [second["id"]], "requires_verification": True}
+        case = {"output_contract": ["tables"]}
+        r = {"status": {"state": "partial"}, "result": {"questions": [q], "tables": [{"number":"1"}]},
+             "uncertainty": {}, "evidence": {"block_index": [first, second]}}
+        contract.complete_verified_answers(r, [q])
+        self.assertEqual([hit["id"] for hit in q["evidence"]], [first["id"], second["id"]])
+        self.assertEqual(r["changes"][0]["source_blocks"], [first["id"], second["id"]])
+        self.assertEqual(contract.evidence_errors(case, r, "."), ["result.tables: explicitly requested table 2 is missing"])
+        r["result"]["tables"].append({"number": "2"})
+        self.assertEqual(contract.evidence_errors(case, r, "."), [])
+        q["supporting_blocks"].append("absent")
+        self.assertTrue(contract.evidence_errors(case, r, "."))
+    def test_optional_field_is_checked_and_markdown_is_projected_as_file(self):
+        case = {"output_contract": {"type": "object", "required": ["content_markdown"],
+                                    "properties": {"content_markdown": {"type": "file"},
+                                                   "reviewed": {"type": "boolean"}}}}
+        result = {"case_id": "review", "status": {"state": "success", "notes": []},
+                  "result": {"document": {"title": "Paper"}}, "evidence": {}, "uncertainty": {}}
+        with tempfile.TemporaryDirectory() as temp:
+            (Path(temp)/"document.md").write_text("# Paper", encoding="utf8")
+            contract.project_case_fields(case, result, {}, temp)
+            self.assertEqual(result["content_markdown"], "document.md")
+            self.assertFalse(contract.contract_errors(case, result, temp))
+            result.update(reviewed="true")
+            self.assertEqual(contract.contract_errors(case, result, temp), ["reviewed: expected boolean"])
+
+    def test_reviewed_answer_drops_context_from_a_different_block(self):
+        source = {"id": "p2-b01", "page": 2, "bbox": [1, 2, 3, 4], "text": "New source"}
+        result = {"uncertainty": {}, "evidence": {"block_index": [source]}}
+        for has_id in (False, True):
+            with self.subTest(has_id=has_id):
+                context = {"page": 1, **({"block_id": "p1-b02"} if has_id else {})}
+                answer = {"question": "Which model?", "answer": "Baseline", "status": "verified",
+                          "answer_block": source["id"], "table_context": context,
+                          "evidence": [{"id": "p1-b02", "contains_answer": True}], "requires_verification": True}
+                contract.complete_verified_answers(result, [answer])
+                self.assertNotIn("table_context", answer)
+                self.assertEqual(answer["evidence"][0]["id"], source["id"])
+                self.assertFalse(answer["requires_verification"])
+
+    def test_questions_from_task_and_json_objects_reach_the_result(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            task = root/"task.md"
+            task.write_text("1. 单位？\n10. What is the mean?\n（11）样本数？\n~~~\n- 示例？\n~~~\n"
+                            "- Is x > 2?\n- Is x < 2?\n", encoding="utf-8-sig")
+            questions = root/"q.json"
+            questions.write_text('{"questions":[{"id":"q1","query":"What is the mean?"}]}', encoding="utf8")
+            self.assertEqual(run_case.collect_questions({"tasks": {"questions": [{"text":"单位？"}]}}, task, questions),
+                             ["What is the mean?", "单位？", "样本数？", "Is x > 2?", "Is x < 2?"])
+
     def test_markdown_inline_and_unknown_required_field(self):
         case = {"output_contract": {"properties": {"markdown": {"type": "string"},
                                                     "translation": {"type": "object"}},
@@ -211,6 +629,105 @@ class OCRAndEvidenceTests(unittest.TestCase):
 
 @unittest.skipIf(parser.fitz is None, "PyMuPDF unavailable")
 class PDFIntegrationTests(unittest.TestCase):
+    def test_duplicate_numbers_export_unique_table_files_and_check_identity(self):
+        with tempfile.TemporaryDirectory() as temp, redirect_stdout(StringIO()):
+            root = Path(temp)
+            pdf, out = root/"two_tables.pdf", root/"out"
+            with parser.fitz.open() as document:
+                page = document.new_page()
+                for n, y in enumerate((180, 450), 1):
+                    page.insert_text((80, y-18), f"Table 1: Laboratory {n} distinct measurements", fontsize=10)
+                    for x in (80, 210, 340):
+                        page.draw_line((x, y), (x, y+68))
+                    for offset in (0, 22, 44, 68):
+                        page.draw_line((80, y+offset), (340, y+offset))
+                    values = [("Material", "Temperature (K)"), ("Control", str(280+n*20)), ("Sample", str(280+n*40))]
+                    for i, (label, value) in enumerate(values):
+                        page.insert_text((86, y+15+22*i), label, fontsize=9)
+                        page.insert_text((219, y+15+22*i), value, fontsize=9)
+                document.save(pdf)
+            args = ["--pdf", str(pdf), "--out", str(out), "--work", str(root/"work"), "--ocr", "off"]
+            self.assertEqual(run_case.main(args), 0)
+            result = run_case._read_json(out/"result.json")
+            tables = result["result"]["tables"]
+            self.assertEqual([table["number"] for table in tables], ["1", "1"])
+            exports = [table["files"] for table in tables]
+            self.assertEqual(len({path for files in exports for path in files.values()}), 6)
+            grids = [run_case._read_json(out/files["json"]) for files in exports]
+            self.assertEqual([grid["id"] for grid in grids], [table["id"] for table in tables])
+            self.assertEqual([grid["grid"][2][1] for grid in grids], ["320", "360"])
+            self.assertEqual(run_case.main(args + ["--validate-result"]), 0)
+            (out/exports[0]["json"]).write_bytes((out/exports[1]["json"]).read_bytes())
+            grids[1]["input_sha256"] = "another-input"
+            (out/exports[1]["json"]).write_text(json.dumps(grids[1]), encoding="utf8")
+            (out/exports[0]["html"]).unlink()
+            altered = run_case._read_json(out/"document.json")
+            altered["input"]["sha256"] = "another-input"
+            (out/"document.json").write_text(json.dumps(altered), encoding="utf8")
+            errors = contract.evidence_errors({}, result, out)
+            self.assertTrue(any("checksum differs" in error for error in errors), errors)
+            self.assertTrue(any("different table" in error for error in errors), errors)
+            self.assertTrue(any("different input PDF checksum" in error for error in errors), errors)
+            self.assertTrue(any("missing html export" in error for error in errors), errors)
+            self.assertEqual(run_case.main(args + ["--validate-result"]), 1)
+
+    def test_raster_body_beneath_selectable_header_is_read(self):
+        if not shutil.which("tesseract"):
+            self.skipTest("Tesseract unavailable")
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            pdf = root/"mixed.pdf"
+            phrase = "Measured capacitor leakage current was 41 microamperes"
+            heading = "North laboratory document register and revision page"
+            with parser.fitz.open() as native, parser.fitz.open() as mixed:
+                scan = native.new_page(width=500, height=630)
+                scan.insert_text((45, 85), phrase + ".", fontsize=15)
+                scan.insert_text((45, 120), "The test voltage was held at 10 V.", fontsize=15)
+                page = mixed.new_page()
+                page.insert_text((45, 45), heading, fontsize=13)
+                page.insert_image(parser.fitz.Rect(40, 90, 555, 741), pixmap=scan.get_pixmap(dpi=150))
+                page.insert_text((48, 787), "Internal archive copy distributed by research services", fontsize=10)
+                mixed.save(pdf)
+            unread = parser.parse_document(str(pdf), str(root/"off"), ocr="off", quiet=True)
+            self.assertEqual(unread["status"]["state"], "partial")
+            self.assertEqual(unread["status"]["pages_unreadable"], [1])
+            read = parser.parse_document(str(pdf), str(root/"ocr"), ocr="tesseract", dpi=220, quiet=True)
+            self.assertEqual(read["pages"][0]["text_source"], "text_layer+ocr:tesseract", read["status"]["notes"])
+            self.assertEqual(read["status"]["pages_ocr"], [1])
+            text = " ".join(b["text"] for b in read["blocks"])
+            self.assertEqual(text.count(heading), 1)
+            b = next(b for b in read["blocks"] if phrase in b["text"])
+            self.assertIn("ocr", b["flags"])
+            self.assertTrue(parser.fitz.Rect(40, 90, 555, 741).contains(parser.fitz.Rect(b["bbox"])))
+
+    def test_standalone_finalize_and_recoverable_retries_keep_the_previous_delivery(self):
+        with tempfile.TemporaryDirectory() as temp, redirect_stdout(StringIO()):
+            root = Path(temp)
+            pdf = root/"paper.pdf"
+            with parser.fitz.open() as document:
+                document.new_page().insert_text((60, 100), "The published result includes a complete native text page.")
+                document.save(pdf)
+            out = root/"out"
+            parse = ["--pdf", str(pdf), "--out", str(out), "--work", str(root/"work"), "--ocr", "off"]
+            self.assertEqual(run_case.main(parse), 0)
+            self.assertEqual(run_case.main(["--out", str(out), "--finalize"]), 0)
+            self.assertEqual(run_case.main(["--out", str(out), "--validate-result", "--case", str(root/"absent.json")]), 1)
+            (out/"review.md").write_text("Manual notes", encoding="utf8")
+            snapshot = {p.relative_to(out): p.read_bytes() for p in out.rglob("*") if p.is_file()}
+            self.assertEqual(run_case.main([*parse, "--pdf", str(root/"missing.pdf")]), 2)
+            with patch.object(run_case, "write_result", side_effect=OSError("simulated write failure")):
+                self.assertEqual(run_case.main(parse), 2)
+            with run_case._output_lock(out):
+                self.assertEqual(run_case.main(parse), 2)
+            self.assertEqual({p.relative_to(out): p.read_bytes() for p in out.rglob("*") if p.is_file()}, snapshot)
+            self.assertEqual(run_case.main(parse), 0)
+            self.assertEqual((out/"review.md").read_text(encoding="utf8"), "Manual notes")
+            case = root/"case.json"
+            case.write_text('{"case_id":"standalone-demo"}', encoding="utf8")
+            self.assertEqual(run_case.main([*parse, "--case", str(case)]), 0)
+            self.assertEqual(run_case.main(["--out", str(out), "--finalize"]), 1)
+            self.assertEqual(run_case.main(["--out", str(out), "--finalize", "--case", str(case)]), 0)
+
     def test_tesseract_checks_sparse_layout_when_default_finds_very_little(self):
         with parser.fitz.open() as doc:
             page = doc.new_page(width=200, height=100)
@@ -220,11 +737,16 @@ class PDFIntegrationTests(unittest.TestCase):
             sparse = (header + "1\t1\t1\t10\t20\t25\t15\t96\t中国\n"
                       + "1\t1\t1\t40\t20\t60\t15\t90\t科学\n")
             completed = [subprocess.CompletedProcess([], 0, tsv) for tsv in (default, sparse)]
-            with patch.object(subprocess, "run", side_effect=completed):
+            with patch.object(subprocess, "run", side_effect=completed) as invoke:
                 lines = parser._run_tesseract_cli(image, "tesseract", "chi_sim", page)
+            self.assertEqual(invoke.call_args.args[0][-2:], ["-c", "tessedit_create_tsv=1"])
             self.assertEqual(lines[0].text, "中国 科学")
             self.assertEqual(lines[0].meta["tesseract_psm"], "11")
             self.assertEqual(lines[0].bbox, (10, 20, 100, 35))
+
+    def test_tesseract_plain_text_diagnostic(self):
+        with self.assertRaisesRegex(ValueError, "word-coordinate TSV"):
+            parser._tesseract_word_groups("Plain text OCR result\n")
 
     def test_rendered_scan_can_be_encoded_without_pillow(self):
         with parser.fitz.open() as doc, patch.dict(sys.modules, {"PIL": None}):
@@ -289,6 +811,8 @@ class PDFIntegrationTests(unittest.TestCase):
                     self.assertIn("315 K", doc[n - 1].get_textbox(bbox + (-0.1, -0.1, 0.1, 0.1)))
             answer = result["result"]["questions"][0]
             answer.update(answer="315 K under steady operation", answer_block=block["id"], status="verified")
+            answer["numeric_checks"]=[{"statement":"315 K","source_blocks":[block["id"]],
+                                       "source_quote":block["text"]}]
             run_case.write_result(root/"out", result)
             self.assertEqual(run_case.main(args + ["--validate-result"]), 1)
             self.assertEqual(run_case.main(args + ["--finalize"]), 0)

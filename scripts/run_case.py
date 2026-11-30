@@ -15,21 +15,29 @@ Usage (inside the Skill directory):
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
+import re
 import shutil
 import sys
 import tempfile
 import time
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-from output_contract import complete_verified_answers, contract_errors, evidence_errors, project_case_fields, unfinished_questions
+from output_contract import (
+    complete_verified_answers, content_review, contract_errors, evidence_errors, field_specs,
+    project_case_fields, unfinished_questions,
+)
 
-REVIEW_REASONS = ("candidate answers need source verification", "output contract requires review")
+CONTENT_REVIEW = "content needs source verification"
+REVIEW_REASONS = ("candidate answers need source verification", "output contract requires review", CONTENT_REVIEW)
+DEFAULT_CASE = "/input/case.json"
 
 
 def _log(msg: str) -> None:
@@ -125,36 +133,43 @@ def find_task_md(case_path: str) -> Optional[str]:
 
 def collect_questions(case: dict, task_md: Optional[str], explicit: Optional[str]) -> List[str]:
     qs: List[str] = []
+
+    def add_items(items):
+        if isinstance(items, dict):
+            items = items.get("questions", [])
+        if not isinstance(items, list):
+            return
+        for item in items:
+            if isinstance(item, dict):
+                item = next((item[k] for k in ("question", "query", "text", "prompt", "id")
+                             if isinstance(item.get(k), str) and item[k].strip()), None)
+            if isinstance(item, str) and item.strip():
+                qs.append(item.strip())
+
     if explicit:
         if os.path.isfile(explicit):
-            v = _read_json(explicit)
-            qs.extend(v if isinstance(v, list) else v.get("questions", []))
+            add_items(_read_json(explicit))
         else:
             qs.extend(q.strip() for q in explicit.split(";") if q.strip())
     for key in ("questions", "queries", "tasks", "asks"):
-        v = case.get(key)
-        if isinstance(v, list):
-            for it in v:
-                if isinstance(it, str):
-                    qs.append(it)
-                elif isinstance(it, dict):
-                    for k2 in ("question", "query", "text", "prompt", "id"):
-                        if isinstance(it.get(k2), str):
-                            qs.append(it[k2]); break
-        elif isinstance(v, dict) and isinstance(v.get("questions"), list):
-            qs.extend(q for q in v["questions"] if isinstance(q, str))
+        add_items(case.get(key))
     if task_md and os.path.isfile(task_md):
-        txt = open(task_md, "r", encoding="utf-8", errors="replace").read()
-        # questions listed as numbered / bulleted lines ending with '?' or '？'
+        txt = Path(task_md).read_text(encoding="utf-8-sig", errors="replace")
+        marker = re.compile(r"^\s*(?:[-*+]\s+|[（(]\d+[）)]\s*|\d+[.)、．]\s*)(.+[?？])\s*$")
+        fence = None
         for line in txt.splitlines():
-            s = line.strip()
-            if (s[:2] in ("1.", "2.", "3.", "4.", "5.", "6.", "7.", "8.", "9.") or s[:2] in ("- ", "* ")) \
-                    and (s.endswith("?") or s.endswith("？")) and 8 < len(s) < 400:
-                qs.append(s.lstrip("-*0123456789. ").strip())
+            delimiter = re.match(r"^\s*(`{3,}|~{3,})", line)
+            if delimiter:
+                if fence is None:
+                    fence = delimiter[1]
+                elif delimiter[1].startswith(fence) and not line[delimiter.end():].strip():
+                    fence = None
+            elif fence is None and (match := marker.match(line)):
+                qs.append(match[1].strip())
     # de-dup, keep order
     seen, out = set(), []
     for q in qs:
-        k = _norm(q)
+        k = re.sub(r"\s+", " ", q).strip().rstrip("?？").casefold()
         if k and k not in seen:
             seen.add(k); out.append(q)
     return out
@@ -216,6 +231,8 @@ def build_result(case: dict, case_path: str, parsed: dict, out_dir: str, started
             "evidence": a.get("evidence", []),
             "evidence_text": [e["text"] for e in a.get("evidence", [])][:2],
         })
+        if a.get("table_context"):
+            questions_out[-1]["table_context"] = a["table_context"]
     pending_answers = [q["question"] for q in questions_out if q["requires_verification"]]
     pending = st["state"] == "success" and bool(pending_answers)
     result: Dict[str, Any] = {
@@ -233,15 +250,17 @@ def build_result(case: dict, case_path: str, parsed: dict, out_dir: str, started
             "elapsed_s": round(time.monotonic() - started, 2),
             "notes": list(st["notes"]),
             "limits": ["Candidate answers need verification against the original page",
-                       "No LaTeX reconstruction or OCR of regions on a page with a usable text layer",
+                       "Image table OCR supplies source text and coordinates for review. It does not infer a grid.",
                        "Layout heuristics target single and double columns"],
         },
         "result": {
             "document": parsed["document"],
             "sections": parsed["sections"],
             "reading_order": [b["id"] for b in parsed["blocks"]],
-            "tables": [{"id": t["id"], "number": t.get("number"), "page": t["page"], "caption": t.get("caption"),
+            "tables": [{"id": t["id"], "number": t.get("number"), "page": t["page"], "bbox": t["bbox"],
+                        "caption": t.get("caption"), "caption_block": t.get("caption_block"),
                         "rows": t["row_count"], "cols": t["col_count"], "markdown": t.get("markdown"),
+                        "files": t.get("files", {}),
                         "continued_from": t.get("continued_from"), "continued_by": t.get("continued_by")} for t in parsed["tables"]],
             "figures": parsed["figures"],
             "equations": parsed["equations"],
@@ -268,13 +287,26 @@ def build_result(case: dict, case_path: str, parsed: dict, out_dir: str, started
             "notes": st["notes"],
             "not_done": st["not_done"],
             "questions_to_verify": pending_answers,
+            "unresolved_table_captions": parsed.get("unresolved_table_captions", []),
+            "image_table_evidence": parsed.get("image_table_evidence", []),
         },
         "changes": [],
         "sources": [{"type": "file", "path": parsed["input"]["path"], "sha256": parsed["input"].get("sha256"), "pages": st["pages_total"]}],
         "tools": parsed["parser"],
-        "runtime": {"python": sys.version.split()[0], "pdfparse": parsed["parser"]["version"]},
+        "runtime": {"python": sys.version.split()[0], "pdfparse": parsed["parser"]["version"],
+                    "entrypoint": str(Path(__file__).resolve())},
     }
-    return project_case_fields(case, result, parsed, out_dir)
+    result = project_case_fields(case, result, parsed, out_dir)
+    update_content_review(case, result)
+    return result
+
+
+def update_content_review(case, result):
+    pending = content_review(case, result)
+    result["uncertainty"]["content_review"] = pending
+    if pending and result["status"]["state"] == "success":
+        result["status"].update(state="partial", reason=CONTENT_REVIEW)
+    return pending
 
 
 def _review_summary(result, out_dir):
@@ -288,6 +320,15 @@ def _review_summary(result, out_dir):
             print(f"{key}: {pages[:12]} ({len(pages)} total)")
     for message in uncertainty.get("contract_errors", [])[:8]:
         print(f"Required output: {message[:240]}")
+    checks = uncertainty.get("content_review", [])
+    for check in checks[:8]:
+        where = " ".join(str(x) for x in (f"page {check['page']}" if check["page"] else "", check.get("block") or "") if x)
+        print(f"Check {check['field']}: {check['message']} {where}".rstrip())
+    if len(checks) > 8:
+        print(f"See uncertainty.content_review for all {len(checks)} checks.")
+    for row in uncertainty.get("image_table_evidence", [])[:2]:
+        lines = " | ".join(line["text"] for line in row["lines"][:4])
+        print(f"Image table, page {row['page']} {row['caption_block']} ({row['engine']}): {lines[:250]}")
     questions = (result.get("result") or {}).get("questions", [])
     pending = unfinished_questions(questions)
     for q in pending[:8]:
@@ -300,54 +341,122 @@ def _review_summary(result, out_dir):
         print(f"See result.questions for all {len(pending)} questions.")
 
 
-def _validate(case, args):
+def _validate(case, args, case_available):
     out_dir = args.out
     result = _read_json(os.path.join(out_dir, "result.json"))
     if not isinstance(result, dict):
         raise ValueError("result.json must be an object")
+    runtime = result.get("runtime")
+    if isinstance(runtime, dict) and runtime.get("case_required") and not case_available:
+        raise FileNotFoundError("This result was generated with a case file. Use --case to validate its output contract.")
     body = result.get("result")
     questions = body.get("questions", []) if isinstance(body, dict) else []
     status = result.get("status")
+    pending = content_review(case, result)
     if (args.finalize and isinstance(body, dict) and isinstance(status, dict)
         and isinstance(questions, list) and isinstance(result.get("uncertainty"), dict)):
+        import review
+        review.canonicalize(result)
         complete_verified_answers(result, questions)
+        if isinstance(body.get("document"), dict) and isinstance(body.get("references"), list) and (
+            body["references"] or body["document"].get("reference_count") is not None
+        ):
+            body["document"]["reference_count"] = len(body["references"])
+        project_case_fields(case, result, {}, out_dir, refresh=True)
+        pending = update_content_review(case, result)
         result["uncertainty"]["questions_to_verify"] = [q["question"] for q in unfinished_questions(questions)
                                                         if isinstance(q.get("question"), str)]
         result["uncertainty"]["contract_errors"] = contract_errors(case, result, out_dir)
         status["notes"] = [note for note in status.get("notes", [])
                            if not note.startswith("Output contract needs completion: ")]
         if (status.get("state") == "partial" and status.get("reason") in REVIEW_REASONS
-            and not unfinished_questions(questions)):
+            and not unfinished_questions(questions) and not pending):
             status["state"] = "success"
     errors = contract_errors(case, result, out_dir) + evidence_errors(case, result, out_dir)
+    import delivery
+    import review
+    errors.extend(review.numeric_errors(result))
+    if not args.finalize:
+        errors.extend(delivery.errors(result, out_dir))
     if isinstance(body, dict) and isinstance(questions, list):
         expected = collect_questions(case, args.task or find_task_md(args.case), args.questions)
         present = {q["question"] for q in questions if isinstance(q, dict) and isinstance(q.get("question"), str)}
         errors.extend(f"result.questions: missing question {q!r}" for q in expected if q not in present)
     if args.finalize and isinstance(status, dict):
-        if status.get("state") == "success" and errors:
+        if status.get("state") == "success" and (errors or pending):
             status.update(state="partial", reason="output contract requires review")
         elif status.get("state") == "success":
             status["reason"] = None
-        write_result(out_dir, result)
+        with tempfile.TemporaryDirectory(dir=out_dir, prefix=".finalize-") as staging:
+            stage = Path(staging)
+            for name in ("document.json", "document.md", "tables", "pages", "equations",
+                         "initial-document.json", "initial-document.md"):
+                source = Path(out_dir)/name
+                if source.is_file():
+                    shutil.copy2(source, stage/name)
+                elif source.is_dir():
+                    shutil.copytree(source, stage/name)
+            delivery.synchronize(result, stage)
+            with _replace_artifacts(stage, out_dir):
+                write_result(out_dir, result)
+    if pending and isinstance(status, dict) and status.get("state") == "success":
+        errors.extend(f"{item['field']}: {item['message']}" for item in pending)
     print(json.dumps({"valid": not errors, "state": status.get("state") if isinstance(status, dict) else None,
-                      "errors": errors[:20], "error_count": len(errors)}, ensure_ascii=True))
+                      "errors": errors[:20], "error_count": len(errors), "content_review_count": len(pending),
+                      "content_review": pending[:8]}, ensure_ascii=False))
     return int(bool(errors))
 
 
-def _copy_artifacts(stage, out_dir):
-    for name in ("document.json", "document.md", "tables", "pages"):
-        src, dst = stage/name, Path(out_dir)/name
-        if src.is_file():
-            shutil.copy2(src, dst)
-        elif name in ("tables", "pages"):
-            if dst.is_dir():
-                shutil.rmtree(dst)
-            if src.is_dir():
+@contextmanager
+def _output_lock(out_dir):
+    """Prevent two parse/finalize commands from changing the same delivery directory."""
+    key = hashlib.sha256(os.fsencode(os.path.normcase(str(Path(out_dir).resolve())))).hexdigest()
+    lock_path = Path(tempfile.gettempdir()) / f"reading01-{key}.lock"
+    with lock_path.open("a+b") as lock:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise RuntimeError(f"Output directory is already in use: {out_dir}") from exc
+        yield
+
+
+@contextmanager
+def _replace_artifacts(stage, out_dir):
+    """Stage the managed files on the destination volume and roll back a failed publish."""
+    out = Path(out_dir)
+    names = ("document.json", "document.md", "tables", "pages", "equations",
+             "initial-document.json", "initial-document.md")
+    with tempfile.TemporaryDirectory(dir=out, prefix=".publish-") as temp:
+        incoming = Path(temp) / "incoming"
+        previous = Path(temp) / "previous"
+        incoming.mkdir()
+        previous.mkdir()
+        for name in names:
+            src, dst = stage/name, incoming/name
+            if src.is_file():
+                shutil.copy2(src, dst)
+            elif src.is_dir():
                 shutil.copytree(src, dst)
+        with ExitStack() as rollback:
+            for name in names:
+                src, dst, backup = incoming/name, out/name, previous/name
+                if os.path.lexists(dst):
+                    os.replace(dst, backup)
+                    rollback.callback(os.replace, backup, dst)
+                if src.exists():
+                    os.replace(src, dst)
+                    rollback.callback(os.replace, dst, src)
+            yield
+            rollback.pop_all()
 
 
-def _run_case(args, case, started):
+def _run_case(args, case, started, keep_previous, case_available):
     args.task = args.task or find_task_md(args.case)
     pdf = args.pdf or find_pdf(case, args.case, ["/input", "/app/input", "/data"])
     if not pdf or not os.path.isfile(pdf):
@@ -371,21 +480,29 @@ def _run_case(args, case, started):
         else:
             lang = "chi_sim+eng" if any("\u4e00" <= char <= "\u9fff" for char in sample) else "eng"
     questions = collect_questions(case, args.task, args.questions)
+    task_text = Path(args.task).read_text(encoding="utf-8-sig", errors="replace") if args.task else ""
+    wants_tables = bool(re.search(r"\btables?\b|表格|表\s*\d|单元格", task_text + "\n" + "\n".join(questions), re.I))
+    wants_tables |= bool(set(field_specs(case)) & {"tables", "table_data", "table_cells"})
     with tempfile.TemporaryDirectory(dir=args.work, prefix="parse-") as temp:
         parsed = parser.parse_document(pdf, temp, lang=lang, ocr=args.ocr, pages=args.pages, dpi=args.dpi,
                                       password=args.password, questions=questions or None, quiet=True,
-                                      deadline=started + args.max_seconds)
-        _copy_artifacts(Path(temp), args.out)
-    result = build_result(case, args.case, parsed, args.out, started)
-    write_result(args.out, result)
+                                      deadline=started + args.max_seconds, ocr_table_regions=wants_tables)
+        if keep_previous and parsed["status"]["state"] == "failed":
+            _log(f"Retry failed: {parsed['status']['reason']}. Previous result and files were kept.")
+            return 1
+        with _replace_artifacts(Path(temp), args.out):
+            result = build_result(case, args.case, parsed, args.out, started)
+            result["runtime"]["case_required"] = case_available
+            write_result(args.out, result)
     _log(f"PDF: {pdf}")
+    _log(f"Parser {parsed['parser']['version']} | entrypoint {Path(__file__).resolve()}")
     _review_summary(result, args.out)
     return int(result["status"]["state"] == "failed")
 
 
 def main(argv: Optional[List[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="Parse the case PDF into a grounded structured result.")
-    ap.add_argument("--case", default="/input/case.json")
+    ap.add_argument("--case", help=f"Case metadata, defaults to {DEFAULT_CASE}")
     ap.add_argument("--pdf", help="Override the PDF path")
     ap.add_argument("--task", help="Path to task.md")
     ap.add_argument("--out", default="/app/output")
@@ -401,31 +518,59 @@ def main(argv: Optional[List[str]] = None) -> int:
     final.add_argument("--validate-result", action="store_true", help="Check the result without modifying it")
     final.add_argument("--finalize", action="store_true", help="Refresh projected answers, then validate the result")
     args = ap.parse_args(argv)
+    explicit_case = args.case is not None
+    args.case = args.case or DEFAULT_CASE
     if not math.isfinite(args.max_seconds) or args.max_seconds < 0:
         ap.error("--max-seconds must be finite and nonnegative")
     start = time.monotonic()
     os.makedirs(args.out, exist_ok=True)
-    case: dict = {}
+    checking = args.validate_result or args.finalize
     try:
-        if os.path.isfile(args.case):
-            loaded = _read_json(args.case)
-            if not isinstance(loaded, dict):
-                raise ValueError("case.json must be an object")
-            case = loaded
-        elif args.validate_result or args.finalize or not args.pdf:
-            raise FileNotFoundError(f"case file not found: {args.case}")
-        if args.validate_result or args.finalize:
-            return _validate(case, args)
-        os.makedirs(args.work, exist_ok=True)
-        write_result(args.out, fallback_result(case, args.case, args.out, "partial", "PDF analysis started", start))
-        return _run_case(args, case, start)
+        with _output_lock(args.out):
+            return _execute(args, explicit_case, checking, start)
     except Exception as exc:
-        if args.validate_result or args.finalize:
+        if checking:
             print(json.dumps({"valid": False, "errors": [str(exc)]}, ensure_ascii=True))
             return 1
+        _log(f"{type(exc).__name__}: {exc}")
+        return 2
+
+
+def _execute(args, explicit_case, checking, start):
+    existing = Path(args.out) / "result.json"
+    case = {}
+    keep_previous = False
+    try:
+        if not checking and existing.is_file():
+            try:
+                previous = _read_json(existing)
+            except (ValueError, OSError):
+                pass
+            else:
+                keep_previous = isinstance(previous, dict) and isinstance(previous.get("result"), dict)
+        case_available = os.path.isfile(args.case)
+        if case_available:
+            case = _read_json(args.case)
+            if not isinstance(case, dict):
+                case = {}
+                raise ValueError("case.json must be an object")
+        elif (checking and explicit_case) or not (checking or args.pdf):
+            raise FileNotFoundError(f"case file not found: {args.case}")
+        if checking:
+            return _validate(case, args, case_available)
+        os.makedirs(args.work, exist_ok=True)
+        if not keep_previous:
+            write_result(args.out, fallback_result(case, args.case, args.out, "partial", "PDF analysis started", start))
+        return _run_case(args, case, start, keep_previous, case_available)
+    except Exception as exc:
+        if checking:
+            raise
         reason = f"{type(exc).__name__}: {exc}"
         _log(reason)
-        write_result(args.out, fallback_result(case, args.case, args.out, "failed", reason, start))
+        if keep_previous:
+            _log("Previous result and files were kept.")
+        else:
+            write_result(args.out, fallback_result(case, args.case, args.out, "failed", reason, start))
         return 2
 
 

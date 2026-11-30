@@ -1,0 +1,32 @@
+import copy
+import unittest
+import review
+
+class ReviewTests(unittest.TestCase):
+    def test_formula_canonicalization_preserves_source_and_is_idempotent(self):
+        r={"result":{"equations":[{"text":"broken","latex":r"x^2","status":"verified"}]}}
+        review.canonicalize(r); review.canonicalize(r)
+        e=r["result"]["equations"][0]
+        self.assertEqual(e["source_text"],"broken")
+        self.assertEqual(e["text"],r"x^2")
+
+    def test_math_headings_removed_without_losing_children(self):
+        r={"result":{"sections":[{"id":"a","title":"∬","children":[
+           {"id":"b","title":"Methods","children":[]}]}]}}
+        self.assertEqual(review.canonicalize(r),["a"])
+        self.assertEqual(r["result"]["sections"][0]["id"],"b")
+
+    def test_numeric_check_catches_wrong_denominator_and_exponent(self):
+        q={"status":"verified","answer":"530/613 and 10^10 K","numeric_checks":[
+          {"statement":"530/613","source_blocks":["a"],"source_quote":"530/610"},
+          {"statement":"10^10 K","source_blocks":["a"],"source_quote":"10^9 K"}]}
+        r={"result":{"questions":[q]},"evidence":{"block_index":[{"id":"a","text":"530/610 and 10^9 K"}]}}
+        self.assertEqual(len(review.numeric_errors(r)),2)
+        q["answer"]="530/610 and 10^9 K"
+        q["numeric_checks"][0]["statement"]="530/610"
+        q["numeric_checks"][1]["statement"]="10^9 K"
+        self.assertEqual(review.numeric_errors(r),[])
+
+    def test_numeric_answer_requires_source_check(self):
+        r={"result":{"questions":[{"status":"verified","answer":"21 K"}]}}
+        self.assertTrue(review.numeric_errors(r))

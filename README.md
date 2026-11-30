@@ -76,7 +76,7 @@ python3 scripts/pdfparse.py paper.pdf out_dir --lang eng --ocr auto --pages 1-20
   "sources": [{"type": "file", "path": "/input/x.pdf", "sha256": "…", "pages": 12}]
 }
 ```
-runner 根据 `output_contract` 映射可直接确定的字段，并在终端输出简短待办。核对原文后只需改 `result.questions` 的答案、状态和证据块 ID，补齐契约要求，再运行 `python3 scripts/run_case.py --finalize`。它会根据已确认的块 ID 补充证据，更新自动投影的答案字段，并校验页数、答案和文件。使用 `--validate-result` 可只做校验。输出 `valid` 表示校验状态，`state` 表示实际完成程度。
+runner 根据 `output_contract` 映射字段。终端待办会指出有疑点的结构、页码和证据块。表格问答候选带行标签、表头、单元格和坐标。修订并记录原文证据后运行 `python3 scripts/run_case.py --finalize`，刷新自动投影、参考文献计数和内容待办。使用 `--validate-result` 可只做校验。输出 `valid` 表示契约校验状态，`state` 表示实际完成程度。
 
 ### document.json 块类型
 `title` `authors` `affiliation` `abstract_label` `abstract` `keywords` `heading` `paragraph` `list` `table` `table_caption` `figure` `caption` `equation` `footnote` `reference` `header` `footer` `page_number` `small_text` `other`
@@ -95,7 +95,7 @@ runner 根据 `output_contract` 映射可直接确定的字段，并在终端输
 | 页眉页脚 | 归一化文本跨页重复（≥2 页）才判定；纯数字/符号不算；脚注永远不是页眉 | 不同页眉不误删正文；页码不污染表格 |
 | 分类 | 字号比 + 粗/斜体 + 正则（章节号 `1.`/`1.1`/`III.`/`A.`/`一、`、`Fig./Table`、`[n]`、`(N)`、列表符）；纯数字大字非标题 | 中英文混排、幻灯片数字 |
 | 表格 | `find_tables` 行列跨度 → 显式 `rowspan/colspan` grid；多层表头检测；续表按表头相似 + "continued" 链接 | 合并单元格、跨页续表 |
-| OCR | 无文本页或仅少量文字且有大幅图像的页 → 200 dpi 渲染 → 可用 OCR 引擎；行级置信 < 0.80 标 `uncertain` | 保留短文本页和识别依据 |
+| OCR | 无文字时识别整页，有可选页眉但扫描正文时识别正文区域。行级置信 < 0.80 标 `uncertain` | 保留原生文字和识别依据 |
 | 问答 | 词干化 + bigram 加权 TF-IDF 检索块 → 取最相关句 → 标注 `answer_block` | 答案可核 |
 
 详细算法见 [references/method.md](references/method.md)。
@@ -116,7 +116,7 @@ runner 根据 `output_contract` 映射可直接确定的字段，并在终端输
 ---
 
 ## 5. 限制
-见 [references/limitations.md](references/limitations.md)。要点：不做 LaTeX 化；不读图内文字；不处理竖排/RTL；超大 PDF 请用 `--pages` 分批。
+见 [references/limitations.md](references/limitations.md)。公式保留 Unicode 与坐标，图像曲线和 OCR 表格仍需核对原页。当前版面分析面向横排单、双栏。超大 PDF 可用 `--pages` 分批。
 
 ---
 
@@ -131,6 +131,30 @@ python3 -m unittest discover -s tests -v
 ```
 自测使用与评测相同的入口。它覆盖合成论文、明确关闭 OCR 的扫描件，以及缺失输入。回归测试另覆盖部分页、超时、加密输入、契约字段、OCR 回退与问答证据。真实中文 OCR 检查需要 PyMuPDF、Tesseract 及 `chi_sim` 语言包。仓库原有的合成自测日志记录的是对应生成时间的结果，正式用例表现由平台评测。
 
+### 真实论文与 DeepSeek 对照
+
+将 `WEEKLY_GELU_PDF` 指向公共 GELU 原文，再运行测试。回归断言通过正常入口读取原 PDF 的首次产物，检查首页字段、章节树、图表区分、脚注和文献计数。提供 `WEEKLY_ATTENTION_PDF` 和 `WEEKLY_BERT_PDF` 可额外运行双栏、作者区域与真实表格回归。PDF 单独取得。
+
+泛化评估先选定至少三份未用于调参的材料。覆盖双栏论文、含合并单元格和续表的文档、中英混排或有局部扫描的文档。为每份材料预先写好要核对的字段、表头和数据格、原页、应排除的误分类。首次产物和复核后的终稿分别保存。
+
+DeepSeek 对照使用同一文档、题目、版本、工具、预算和初始会话设置，每个样本成对重复。在终稿和日志准备好之后，运行 `python3 src/compare_runs.py pairs.json`。输入的每对记录引用两个实际产物，可按真实日志填写 `seconds`、`model_requests` 和 `source_page_reads`，未知指标留空。独立核对原文并事先写下检查项，支持 `equals`、`contains` 和 `absent`。最小清单形状如下，内容为格式示例。
+
+```json
+{
+  "cases": [{
+    "case_id": "example",
+    "checks": [
+      {"name": "title", "pointer": "/result/document/title", "equals": "Example title"},
+      {"name": "no false table", "pointer": "/result/tables", "equals": []}
+    ],
+    "pairs": [{
+      "baseline": {"result": "baseline/result.json"},
+      "with_skill": {"result": "with-skill/result.json"}
+    }]
+  }]
+}
+```
+
 ---
 
 ## 7. 文件清单
@@ -142,6 +166,7 @@ GITHUB_URL.txt                公开仓库链接
 scripts/run_case.py           case.json → /app/output/result.json
 scripts/pdfparse.py            解析器（单文件，可独立 CLI）
 src/reproduce.py              本地自测（18 项）
+src/compare_runs.py           对照已记录的两组评估结果
 characterization.json         自测结果的表征（明确标注为本地合成素材）
 references/method.md          算法细节
 references/limitations.md      限制与失败处理
