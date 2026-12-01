@@ -16,6 +16,13 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(review.canonicalize(r),["a"])
         self.assertEqual(r["result"]["sections"][0]["id"],"b")
 
+    def test_numbered_acronym_and_year_survive_review(self):
+        node = {"id": "a", "number": "2.1", "title": "IMO 2000 P1", "children": []}
+        result = {"result": {"sections": [node]}}
+        self.assertEqual(review.canonicalize(result), [])
+        self.assertEqual(result["result"]["sections"], [node])
+        self.assertFalse(review.meaningful_heading("2000 = 1", "2.2"))
+
     def test_numeric_check_catches_wrong_denominator_and_exponent(self):
         q={"status":"verified","answer":"530/613 and 10^10 K","numeric_checks":[
           {"statement":"530/613","source_blocks":["a"],"source_quote":"530/610"},

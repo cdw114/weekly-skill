@@ -7,8 +7,8 @@
 ---
 
 ## 1. 行提取（`extract_lines`）
-- `page.get_text("dict")` → block → line → span。每个 span 有 `text, size, font, flags, bbox`。
-- 同一行内相邻 span 若字号比 < 0.80 且基线上移 ≥ 15% → 上标；下移 → 下标；映射到 Unicode（`⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁼⁽⁾`、`₀-₉` 等），否则保留 `_{}`/`^{}`。
+- `page.get_text("rawdict")` 给出 block、line、span 和字符坐标。横排字母数字之间存在符合词距的水平空隙时恢复空格，span 元数据仍保留原提取文字。
+- 较小的数字 span 可依据上标标记或垂直位置恢复为 Unicode 上标和下标。带逗号的文献角码保留原顺序和标点。
 - `font` 含 `Symbol`/`CMMI` 且字符为私用区/非法码点 → 通过码点表映射（α β γ … Σ ∑ ∈ ≠）。
 - 字体/字号采用"最长文本 span"的属性作为行属性：`size, bold, italic, font`。
 - `Line` 字段：`text, bbox, size, font, bold, italic, page, block_no, meta`；属性 `x0,y0,x1,y1,cx,cy,width`。
@@ -24,7 +24,7 @@
 
 ## 4. 页眉页脚（`detect_header_footer`）
 - 对每页 `cy < 0.12H` 与 `cy > 0.88H` 的行：`normalize_running(text)` = 小写、数字→`#`、去空白。
-- 同一归一文本出现在 ≥ 2 页（或 ≥ 50% 页）→ `top_texts / bottom_texts`；`page_number_line`：纯数字/罗马数字/`n / m` 在底部或侧边。
+- 在相应页边反复出现的文本进入 `top_texts / bottom_texts`。页边的数字页码或 `n of m` 单独归类。页脚的日-月-年排版日期独立归类。
 - `running_kind(line)`：
   - `FOOTNOTE_RE` 匹配且字号 < 9.5 → 永不判页眉（`*Corresponding author`、`†`、`1 footnote`）
   - 字母数 < 3 的行（纯数字、符号）→ 不按重复文本判定，只按 `page_number_line`
@@ -37,23 +37,17 @@
 
 ### 5.2 带与栏（`_column_regions`）
 输入：去掉 running lines 与表格内行、并暂去掉"脚注样行"（`y0 > 0.80H` 且 `size < 0.92·body`）的行。
-1. 按基线把行聚成"行组"（y 重叠 ≥ 50%）。
-2. **全宽组**：组内行的 x 覆盖 `[min_x0, max_x1]` 且左右两侧没有别的行（左右 ≥ 0.5 cm 空白）→ 作为带分隔符；单独成带，`cut=None`。
-3. 其余相邻行组合成一个带；对每个带调 `_line_column_cut`：
-   - 0.5 pt 竖条覆盖率 `cover[k]`；`cover ≤ 2` 的连续空带为候选 gutter。
-   - 候选宽 ≥ 12 pt，且 `x1 ≤ gutter_left` 的行数 ≥ max(2, ⌈0.25·n⌉)，`x0 ≥ gutter_right` 同样 → 取最宽者为 `cut_x`。
-   - 不满足 → 单栏 `cut=None`。
-   - 常规栏缝没有命中且正文行数不少于 24 时，再试宽度 ≥ 3 pt 的窄栏缝；两侧各需至少 30% 正文行支持，避免把单栏词间空隙当栏缝。
-4. 返回 `bands = [(y0, y1, lines, cut_x)]`，`ncols = max(2 if any cut else 1, …)`。
+1. 聚集反复出现的正文左边界。在垂直范围重叠的区域估计前一栏的右边界，与下一栏的左边界配对。去除过近的重复分界。
+2. 用通栏且旁边无正文的原生块划分横向区段。每个区段优先使用本地栏缝，其次使用在该区段两侧都有文本的整页栏缝；必要时回退到按 0.5 pt 竖条计算的覆盖率。
+3. 返回 `bands = [(y0, y1, lines, cuts)]`。栏数为区段内栏缝数加一，整页使用各区段的最大值。
 
-### 5.3 带内排序（`_order_band_lines`）
-- 有 `cut`：左栏（`cx < cut`）按 `(y0, x0)`，然后右栏。跨越 `cut` 的行（图注、通栏句）归左栏但保持 y 序。
-- 无 `cut`：全部 `(y0, x0)`。
+### 5.3 带内排序（`_column_index`、`_order_column_lines`）
+- 依据行的左边界归栏，栏内按基线和 x 坐标排序，从左到右输出各栏。
 
 ### 5.4 后处理
 - `_promote_labels`：粗体短标签（ABSTRACT / Keywords: / 摘要）若比其正文首行低 ≤ 6 pt 且同 x 起点 → 提到正文前。
-- `_merge_same_baseline`：同基线（dy ≤ 2.5）、x 相邻（≤ 60 pt）、字号接近（< 2）、非"两段都粗" → 合并为一行（`Article history: Received …`）。`merged_fragments` 记在 meta。
-- 脚注样行按最后一个双栏带的 `cut` 归到各栏末尾。
+- `_merge_same_baseline` 只处理同一栏内字号接近且水平距离较短的同基线片段。`merged_fragments` 保留合并位置。
+- 脚注样行按最后一个多栏区段的栏缝归到各栏末尾。
 
 ### 5.5 分类（`classify_line`，按阅读顺序）
 顺序：running → reference（在 refs 区或 `[n]`/`n.` 开头）→ footnote（`FOOTNOTE_RE` 且小字）→ caption（`Fig./Figure/Table/图/表` + 编号）→ heading：
@@ -77,7 +71,7 @@
 - 摘要标签独立判定，支持同行及多段正文。保留标签证据位置，汇总正文时去掉标签。
 
 ### 5.8 最终顺序（`_final_order`）
-top running blocks → 各带：按 `order` 排序的文本块（双栏：左后右）→ 表格插到其所在栏中位于其下方第一个文本块之前 → bottom running blocks。
+正文按区段从上到下、区段内各栏从左到右输出。表格插在所在栏中紧随其后的第一个文本块之前。参考文献支持 `References and Notes`，编号条目在栏页交界处接续时记录主块与 `supporting_blocks`。
 
 ## 6. 表格（`extract_tables`）
 - `page.find_tables()`；每个表 `t.rows[i].cells` 给出每格 bbox，相同 bbox 合并 → `colspan/rowspan`。

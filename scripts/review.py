@@ -2,10 +2,13 @@
 import re
 import unicodedata
 
-def meaningful_heading(text):
+def meaningful_heading(text, number=None):
     words = re.findall(r"[A-Za-z]{4,}", text)
     prose = [w for w in words if w.lower() not in {"sqrt", "frac", "tanh", "mathrm", "left", "right"}]
-    return bool(prose or re.search(r"[一-龥]{2}", text))
+    if prose or re.search(r"[一-龥]{2}", text):
+        return True
+    return bool(number and re.fullmatch(r"[A-Za-z0-9]+(?:[\s-]+[A-Za-z0-9]+)*", text.strip())
+                and re.search(r"\b(?:[A-Z]{2,}[0-9]*|[A-Z][a-z]{2})\b", text))
 
 def canonicalize(result):
     body = result.get("result") or {}
@@ -19,7 +22,7 @@ def canonicalize(result):
         out = []
         for node in nodes:
             children = clean(node.get("children", []))
-            if not meaningful_heading(node.get("title", "")):
+            if not meaningful_heading(node.get("title", ""), node.get("number")):
                 removed.append(node.get("id"))
                 out.extend(children)
             else:

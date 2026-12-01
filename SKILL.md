@@ -1,6 +1,6 @@
 ---
 name: weekly-skill
-description: 阅读01｜解析科学 PDF，按 case.json 和 task.md 交付带页码与证据位置的文本、结构、表格或问答。支持双栏和扫描页 OCR 回退。
+description: 阅读01｜解析科学 PDF，按 case.json 和 task.md 交付带页码与证据位置的文本、结构、表格或问答。支持常见横排双栏、三栏和扫描页 OCR 回退。
 ---
 
 # 阅读01｜文献文档解析
@@ -17,7 +17,7 @@ python3 "$SKILL_DIR/scripts/run_case.py"
 
 脚本会选正文、检测依赖、按需 OCR，并输出 `/app/output/result.json` 和简短待办。提示多份 PDF 有歧义时，只检查题目和材料列表，再加 `--pdf 实际路径` 重跑。依赖缺失时按报错处理。
 
-首次运行核对终端报告的入口、版本与 `result.json` 的 `runtime`。当前版本为 1.3.1。
+首次运行核对终端报告的入口、版本与 `result.json` 的 `runtime`。当前本地版本为 1.3.2。
 
 ## 2. 按待办核对原文
 
@@ -41,7 +41,7 @@ python3 "$SKILL_DIR/scripts/run_case.py" --finalize
 
 收尾将修订后的章节、公式和图表同步到文档与表格导出，首轮文档另存为 initial-document.json/md。编辑后再次收尾，校验会报告未同步结果或定稿后被修改的文档。
 
-题目指定编号时，在 case 中填写 required_equations、required_figures、required_tables 数组。公式逐式核对文本、编号和裁图，再标 status 为 verified。修改表格时更新 grid、cells 和跨度。多面板图按面板记录方法、日期、分辨率、色标。人群、剂量、终点和统计分母逐条绑定来源。
+题目指定编号时，在 case 中填写 required_equations、required_figures、required_tables 数组。公式逐式核对文本、编号和裁图，再标 status 为 verified。修改表格时更新 grid、cells 和跨度。原表以加粗表示分类或入选条件时，在核对过的单元格填写 `bold_ranges`，用从 0 起算、左闭右开的字符区间表示。Markdown 与 HTML 导出会保留这些加粗。多面板图按面板记录方法、日期、分辨率、色标。人群、剂量、终点和统计分母逐条绑定来源。
 
 校正公式写入 latex，收尾自动将其作为 text 的权威内容，原提取保留为 source_text。不要仅修改 verified 标记。复核章节树并删除公式、页眉伪标题，不得只在报告中绕过它。
 

@@ -37,6 +37,7 @@ import sys
 import tempfile
 import time
 from collections import Counter, defaultdict
+from bisect import bisect_right
 from dataclasses import dataclass, field, asdict, replace
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
@@ -51,7 +52,7 @@ except ImportError:  # pragma: no cover
     except ImportError:
         fitz = None
 
-VERSION = "1.3.1"
+VERSION = "1.3.2"
 
 # --------------------------------------------------------------------------------------
 # Data model
@@ -144,17 +145,17 @@ HEADER_RE = re.compile(
 SECTION_RE = re.compile(
     r"^\s*(?P<num>\d{1,2}(?:\.\d{1,2}){0,3}|[A-Z]\.\d+(?:\.\d+)*|[IVXLC]{1,5}|[A-Z](?=[\.\)]\s|\s+[A-Z]))[\.\)]?\s+(?P<title>\S.*)$")
 SECTION_NUM_ONLY = re.compile(r"^\s*\d{1,2}(?:\.\d{1,2}){0,3}\s*$")
-REFERENCE_HEADING = re.compile(r"^(?:references|bibliography|literature cited|参考文献)\s*[:：.]?$", re.I)
+REFERENCE_HEADING = re.compile(r"^(?:references(?:\s+and\s+notes)?|bibliography|literature cited|参考文献)\s*[:：.]?$", re.I)
 COMMON_HEADING = re.compile(r"^(?:introduction|background|methods?|materials and methods|results|discussion|"
                             r"results and discussion|conclusions?|acknowledg(?:e)?ments?|appendix(?:\s+[A-Z])?|"
-                            r"supplementary (?:material|information)|(?:[\w-]+\s+){0,3}visuali[sz]ations|"
+                            r"supplementary (?:materials?|information)|(?:[\w-]+\s+){0,3}visuali[sz]ations|"
                             r"引言|方法|结果|讨论|结论|致谢|附录)\s*[:：]?$", re.I)
 MARGIN_IDENTIFIER = re.compile(r"^\s*(?:ar\s*xiv\s*:|doi\s*:|https?://|www\.)", re.I)
 CAPTION_RE = re.compile(
     r"^\s*(?P<label>(?P<type>Fig(?:ure)?s?|Table|Scheme|Chart|Eq(?:uation)?s?|Algorithm|图|表|公式)\s*"
     r"\.?\s*(?P<num>S?\d{1,3}[a-zA-Z]?(?:\.\d+)?))"
     r"\s*[\.\:\|—–\-]?\s*(?P<cap>.*)$", re.I)
-REF_RE = re.compile(r"^\s*(?:\[\d{1,3}\]|\d{1,3}\.|\(\d{1,3}\))\s+")
+REF_RE = re.compile(r"^\s*(?:\[(?P<bracket>\d{1,3})\]|(?P<dotted>\d{1,3})\.|\((?P<paren>\d{1,3})\))\s+")
 FOOTNOTE_RE = re.compile(r"^\s*(?:[†‡§¶*]|\d{1,2}|[a-z]\)|[①-⑳])\s*(?:[A-Z]|Corresponding|Present address|E-mail)")
 EQ_TAG_RE = re.compile(r"\((?P<tag>[A-Z]?\d{1,3}[a-zA-Z]?(?:\.\d+)?)\)\s*$")
 LIST_RE = re.compile(r"^\s*(?P<marker>[-•·–—]|\(?[a-zA-Z0-9]{1,3}[\.\)]|\d{1,3}[\.\)])\s+")
@@ -301,11 +302,35 @@ def _legacy_math_glyphs(page, spans):
     return mappings
 
 
+def _word_space(left: str, right: str, gap: float, size: float) -> str:
+    if (left.isascii() and left.isalnum() and right.isascii() and (right.isalnum() or right in "([")
+            and gap >= size * 0.115):
+        return " "
+    return ""
+
+
+def _span_text(span: dict, horizontal: bool) -> str:
+    chars = span["chars"]
+    if not horizontal or not chars:
+        return "".join(c["c"] for c in chars)
+    chunks = [chars[0]["c"]]
+    for previous, current in zip(chars, chars[1:]):
+        chunks.append(_word_space(previous["c"], current["c"], current["bbox"][0] - previous["bbox"][2], span["size"]))
+        chunks.append(current["c"])
+    return "".join(chunks)
+
+
 def extract_lines(page, page_no: int, body_size_hint: Optional[float] = None) -> List[Line]:
     """Span-level extraction with super/subscript recovery. Returns every text line."""
     bounds = page.rect * page.derotation_matrix
     flags = fitz.TEXT_PRESERVE_WHITESPACE | fitz.TEXT_PRESERVE_LIGATURES
-    d = page.get_text("dict", flags=flags, clip=bounds)
+    d = page.get_text("rawdict", flags=flags, clip=bounds)
+    for block in d["blocks"]:
+        for line in block.get("lines", []):
+            horizontal = line.get("dir", (1.0, 0.0))[0] > 0.99
+            for span in line["spans"]:
+                span["text"] = "".join(c["c"] for c in span["chars"])
+                span["spaced_text"] = _span_text(span, horizontal)
     spans_with_gaps = [s for b in d["blocks"] for line in b.get("lines", []) for s in line["spans"]
                        if "\ufffd" in s["text"] and s["font"].lower().startswith("cmex")]
     if spans_with_gaps and (mappings := _legacy_math_glyphs(page, spans_with_gaps)):
@@ -318,6 +343,7 @@ def extract_lines(page, page_no: int, body_size_hint: Optional[float] = None) ->
             codes = mappings.get(span["font"], {})
             if len(encoded) == len(old):
                 span["text"] = "".join(codes.get(ord(e), c) if c == "\ufffd" else c for c, e in zip(old, encoded))
+                span["spaced_text"] = span["text"]
     lines: List[Line] = []
     for b in d.get("blocks", []):
         if b.get("type", 0) != 0:
@@ -327,24 +353,31 @@ def extract_lines(page, page_no: int, body_size_hint: Optional[float] = None) ->
             if not spans:
                 continue
             sizes = [s["size"] for s in spans]
-            dom_size = Counter(round(s["size"], 1) for s in spans).most_common(1)[0][0]
+            size_weights = Counter()
+            for s in spans:
+                size_weights[round(s["size"], 1)] += len(s["text"].strip())
+            dom_size = size_weights.most_common(1)[0][0]
             ref = body_size_hint or dom_size
             line_cy = (ln["bbox"][1] + ln["bbox"][3]) / 2
             pieces: List[str] = []
-            for s in spans:
-                t = _fix_symbol_text(s.get("font", ""), s.get("text", ""))
+            for i, s in enumerate(spans):
+                t = _fix_symbol_text(s.get("font", ""), s["spaced_text"])
                 if not t:
                     continue
                 ratio = s["size"] / ref if ref else 1.0
                 dy = (s["bbox"][1] + s["bbox"][3]) / 2 - line_cy
                 core = t.strip()
-                if ratio < 0.82 and core and all(c.isdigit() or c in "+-=−()n" for c in core):
-                    if dy < -0.12 * ref:
+                if ratio < 0.82 and core and all(c.isdigit() or c in "+-=−–()n,;" for c in core):
+                    if s.get("flags", 0) & fitz.TEXT_FONT_SUPERSCRIPT or dy < -0.12 * ref:
                         pieces.append(t.translate({ord(k): v for k, v in SUP_MAP.items()}))
                         continue
                     if dy > 0.12 * ref:
                         pieces.append(t.translate({ord(k): v for k, v in SUB_MAP.items()}))
                         continue
+                if pieces and ln.get("dir", (1.0, 0.0))[0] > 0.99:
+                    previous = spans[i - 1]
+                    if abs(previous["origin"][1] - s["origin"][1]) < 0.1 * ref:
+                        pieces.append(_word_space(pieces[-1][-1:], t[:1], s["bbox"][0] - previous["bbox"][2], ref))
                 pieces.append(t)
             text = "".join(pieces)
             if not text.strip():
@@ -934,6 +967,21 @@ def detect_header_rows(grid: List[List[Optional[str]]]) -> int:
     return max(1, min(hdr, 3))
 
 
+def table_cell_text(text, bold_ranges, escape, start_tag, end_tag):
+    """Render reviewed bold spans over cell text, using half-open offsets."""
+    if not bold_ranges:
+        return escape(text)
+    parts = []
+    end = 0
+    for start, stop in bold_ranges:
+        if not end <= start < stop <= len(text):
+            return escape(text)
+        parts.extend((escape(text[end:start]), start_tag, escape(text[start:stop]), end_tag))
+        end = stop
+    parts.append(escape(text[end:]))
+    return "".join(parts)
+
+
 def table_to_markdown(t: dict) -> str:
     grid = t["grid"]
     if not grid:
@@ -941,8 +989,8 @@ def table_to_markdown(t: dict) -> str:
     ncol = max(len(r) for r in grid)
     rows = [list(r) + [None] * (ncol - len(r)) for r in grid]
 
-    def cell(c):
-        return "" if c is None else str(c).replace("|", "\\|").replace("\n", " ")
+    def escape(text):
+        return text.replace("|", "\\|").replace("\n", " ")
 
     header_count = max(1, min(t.get("header_rows", 1), len(rows)))
     header = rows[0]
@@ -953,9 +1001,12 @@ def table_to_markdown(t: dict) -> str:
                 for i in range(c["col"], min(ncol, c["col"] + c.get("colspan", 1))):
                     labels[i].append(c["text"])
         header = [" / ".join(dict.fromkeys(values)) for values in labels]
-    out = ["| " + " | ".join(cell(c) for c in header) + " |", "|" + "---|" * ncol]
-    for r in rows[header_count:]:
-        out.append("| " + " | ".join(cell(c) for c in r) + " |")
+    bold = {(c["row"], c["col"]): c["bold_ranges"] for c in t.get("cells", ()) if c.get("bold_ranges")}
+    out = ["| " + " | ".join(escape(str(c)) if c is not None else "" for c in header) + " |", "|" + "---|" * ncol]
+    for ri, row in enumerate(rows[header_count:], header_count):
+        cells = [table_cell_text(str(c), bold.get((ri, ci)), escape, "**", "**") if c is not None else ""
+                 for ci, c in enumerate(row)]
+        out.append("| " + " | ".join(cells) + " |")
     return "\n".join(out)
 
 
@@ -970,6 +1021,10 @@ def table_to_html(t: dict) -> str:
                for ci in range(c["col"], c["col"] + c.get("colspan", 1))
                if (ri, ci) != (c["row"], c["col"])}
     hdr = t.get("header_rows", 1)
+
+    def escape(text):
+        return text.replace("&", "&amp;").replace("<", "&lt;")
+
     out = ["<table>"]
     for ri in range(len(grid)):
         out.append(" <tr>")
@@ -985,7 +1040,7 @@ def table_to_html(t: dict) -> str:
                 attrs.append(f'rowspan="{c["rowspan"]}"')
             if c.get("colspan", 1) > 1:
                 attrs.append(f'colspan="{c["colspan"]}"')
-            txt = (c.get("text") or "").replace("&", "&amp;").replace("<", "&lt;")
+            txt = table_cell_text(c.get("text") or "", c.get("bold_ranges"), escape, "<strong>", "</strong>")
             a = (" " + " ".join(attrs)) if attrs else ""
             out.append(f"  <{tag}{a}>{txt}</{tag}>")
         out.append(" </tr>")
@@ -1027,12 +1082,14 @@ def detect_header_footer(lines_by_page: Dict[int, List[Line]], page_h: float) ->
 
 def page_number_line(l: Line, page_h: float) -> bool:
     t = l.text.strip()
-    if not re.fullmatch(r"[\-\–\s]*\d{1,4}[\-\–\s]*", t):
+    if not re.fullmatch(r"[\-–\s]*\d{1,4}[\-–\s]*|\d{1,4}\s+of\s+\d{1,4}", t, flags=re.I):
         return False
     return l.y0 < page_h * 0.10 or l.y1 > page_h * 0.90
 
 
 def running_kind(l: Line, hf: dict, page_h: float) -> Optional[str]:
+    if l.y0 > page_h * 0.94 and re.fullmatch(r"\d{1,2}\s+[A-Za-z]{3,9}\s+\d{4}", l.text.strip()):
+        return "footer"
     if FOOTNOTE_RE.match(l.text.strip()) and l.size < 9.5:
         return None  # a footnote/corresponding-author note is never a running head
     if page_number_line(l, page_h):
@@ -1351,10 +1408,42 @@ def _line_column_cut(lines: Sequence[Line], min_band: float = 12.0, allow_crossi
     return best
 
 
+def _aligned_column_cuts(lines: Sequence[Line], page_w: float) -> Tuple[float, ...]:
+    """Use repeated prose margins when figures and spanning blocks occupy the gutter."""
+    prose = sorted((l for l in lines if page_w * 0.12 <= l.width <= page_w * 0.55
+                    and len(l.text.split()) >= 5), key=lambda l: l.x0)
+    groups: List[List[Line]] = []
+    for line in prose:
+        if groups and line.x0 - groups[-1][0].x0 <= 2.0:
+            groups[-1].append(line)
+        else:
+            groups.append([line])
+    margins = [g for g in groups if len(g) >= max(3, len(prose) * 0.13)]
+    cuts = []
+    for i, left in enumerate(margins):
+        for right in margins[i + 1:]:
+            separation = right[0].x0 - left[0].x0
+            if separation < page_w * 0.16:
+                continue
+            y0 = max(min(l.y0 for l in left), min(l.y0 for l in right))
+            y1 = min(max(l.y1 for l in left), max(l.y1 for l in right))
+            ends = sorted(l.x1 for l in left if y0 <= l.cy <= y1)
+            if y1 - y0 < 18 or len(ends) < 3:
+                continue
+            edge = ends[int((len(ends) - 1) * 0.85)]
+            right_edge = right[0].x0
+            if 2 <= right_edge - edge <= max(40, separation * 0.25):
+                cut = (edge + right_edge) / 2
+                if not cuts or cut - cuts[-1] >= page_w * 0.10:
+                    cuts.append(cut)
+                break
+    return tuple(cuts)
+
+
 def _column_regions(lines: Sequence[Line], page_w: float, page_h: float, top_limit: float, bottom_limit: float,
-                    full_width_frac: float = 0.55) -> Tuple[List[Tuple[float, float, List[Line], Optional[float]]], int]:
+                    full_width_frac: float = 0.55) -> Tuple[List[Tuple[float, float, List[Line], Tuple[float, ...]]], int]:
     """Partition a page into horizontal bands separated by full-width line groups; inside each band find
-    the column cut. Returns [(y0, y1, lines, cut_x)], n_columns_max."""
+    column boundaries. Returns [(y0, y1, lines, cuts)], n_columns_max."""
     body = list(lines)
     if not body:
         return [], 0
@@ -1364,6 +1453,18 @@ def _column_regions(lines: Sequence[Line], page_w: float, page_h: float, top_lim
                                 min_side_frac=0.22)
     if page_cut is None and len(body) >= 24:
         page_cut = _line_column_cut(body, min_band=3, allow_crossing=2, min_side_frac=0.3)
+    page_cuts = _aligned_column_cuts(body, page_w) or (() if page_cut is None else (page_cut,))
+
+    def cuts_in(inside):
+        local = _aligned_column_cuts(inside, page_w)
+        if local:
+            return local
+        supported = tuple(c for c in page_cuts
+                          if sum(l.x1 <= c for l in inside) >= 2 and sum(l.x0 >= c for l in inside) >= 2)
+        if supported:
+            return supported
+        cut = _line_column_cut(inside, min_band=gutter_width)
+        return () if cut is None else (cut,)
     full: List[List[Line]] = []
     rest: List[List[Line]] = []
     for g in groups:
@@ -1372,49 +1473,42 @@ def _column_regions(lines: Sequence[Line], page_w: float, page_h: float, top_lim
         # a group is a band separator when it spans most of the text area AND nothing else sits beside it
         beside = [l for rg in groups if rg is not g for l in rg
                   if min(l.y1, y1) - max(l.y0, y0) > 0.3 * min(l.height, y1 - y0)]
-        spans_gutter = page_cut is None or any(l.x0 < page_cut < l.x1 and l.width > full_width_frac * page_w for l in g)
+        spans_gutter = not page_cuts or any(l.x0 < page_cuts[0] <= page_cuts[-1] < l.x1
+                                           and l.width > full_width_frac * page_w for l in g)
         if gw > full_width_frac * page_w and not beside and spans_gutter:
             full.append(g)
         else:
             rest.append(g)
     full.sort(key=lambda g: min(l.y0 for l in g))
-    bands: List[Tuple[float, float, List[Line], Optional[float]]] = []
+    bands: List[Tuple[float, float, List[Line], Tuple[float, ...]]] = []
     y_prev = 0.0
     for g in full:
         y0, y1 = min(l.y0 for l in g), max(l.y1 for l in g)
         inside = [l for rg in rest for l in rg if y_prev <= l.cy < y0]
         if inside:
-            bands.append((y_prev, y0, inside, _line_column_cut(inside, min_band=gutter_width)))
-        bands.append((y0, y1, list(g), None))
+            bands.append((y_prev, y0, inside, cuts_in(inside)))
+        adjacent = [l for rg in rest for l in rg if y0 <= l.cy < y1]
+        bands.append((y0, y1, list(g) + adjacent, ()))
         y_prev = y1
     inside = [l for rg in rest for l in rg if l.cy >= y_prev]
     if inside:
-        cut = _line_column_cut(inside, min_band=gutter_width)
-        if cut is None and page_cut is not None and len(inside) >= 6:
-            if sum(l.x1 <= page_cut for l in inside) >= 2 and sum(l.x0 >= page_cut for l in inside) >= 2:
-                cut = page_cut
-        bands.append((y_prev, page_h, inside, cut))
-    ncols = max([2 if b[3] is not None else 1 for b in bands], default=1)
+        bands.append((y_prev, page_h, inside, cuts_in(inside)))
+    ncols = max((len(b[3]) + 1 for b in bands), default=1)
     return bands, ncols
 
 
-def _order_band_lines(lines: List[Line], cut: Optional[float]) -> List[Line]:
-    """Within a band: if two columns, left column top-to-bottom then right column; else top-to-bottom.
-    Lines inside the same native block stay contiguous (paragraph integrity)."""
-    def row_order(column):
-        groups = []
-        for line in sorted(column, key=lambda l: (l.cy, l.x0)):
-            if groups and abs(line.cy - groups[-1][0].cy) <= 1.8:
-                groups[-1].append(line)
-            else:
-                groups.append([line])
-        return [line for group in groups for line in sorted(group, key=lambda l: l.x0)]
+def _column_index(line: Line, cuts: Tuple[float, ...]) -> int:
+    return bisect_right(cuts, line.x0)
 
-    if cut is None or len(lines) < 2:
-        return row_order(lines)
-    left = [l for l in lines if l.cx < cut]
-    right = [l for l in lines if l.cx >= cut]
-    return row_order(left) + row_order(right)
+
+def _order_column_lines(lines: Sequence[Line]) -> List[Line]:
+    groups = []
+    for line in sorted(lines, key=lambda l: (l.cy, l.x0)):
+        if groups and abs(line.cy - groups[-1][0].cy) <= 1.8:
+            groups[-1].append(line)
+        else:
+            groups.append([line])
+    return [line for group in groups for line in sorted(group, key=lambda l: l.x0)]
 
 
 def _merge_same_baseline(lines: List[Line], max_dx: float = 60.0, max_dy: float = 2.5,
@@ -1440,7 +1534,7 @@ def _merge_same_baseline(lines: List[Line], max_dx: float = 60.0, max_dy: float 
             if dy <= max_dy and -2.0 <= dx <= max_dx and abs(l.size - p.size) < 2.0 \
                     and (p.meta.get("figure_text") == l.meta.get("figure_text")) \
                     and (section_number or not (p.bold and l.bold and dx > 4.0)) \
-                    and (l.block_no < 0 or p.block_no < 0 or l.block_no == p.block_no or dx < 25
+                    and (l.block_no < 0 or p.block_no < 0 or l.block_no == p.block_no or dx < max(8.0, p.size)
                          or (section_number and dx <= 36)):
                 sep = " " if dx > 1.0 else ""
                 p.text = p.text.rstrip() + sep + l.text.lstrip()
@@ -1516,26 +1610,20 @@ def build_page_blocks(pno: int, lines: List[Line], tables: List[dict], page_w: f
 
     bands, ncols = _column_regions(body_lines, page_w, page_h, hf["top_limit"], hf["bottom_limit"])
     ordered_lines: List[Line] = []
-    for (y0, y1, bl, cut) in bands:
-        ordered_lines.extend(_order_band_lines(bl, cut))
-    ordered_lines = _promote_labels(ordered_lines)
-    # put footnote-like lines back at the end of their column (use the lowest two-column band's cut)
+    for _, _, band_lines, cuts in bands:
+        columns = [[] for _ in range(len(cuts) + 1)]
+        for line in band_lines:
+            columns[_column_index(line, cuts)].append(line)
+        for column in columns:
+            ordered_lines.extend(_merge_same_baseline(_promote_labels(_order_column_lines(column))))
+    # Put footnote-like lines back at the end of their column, using the lowest multicolumn band.
     if footnote_like:
-        cuts = [b[3] for b in bands if b[3] is not None]
-        gcut = cuts[-1] if cuts else None
-        # the body order already ends with the right column; append left-col footnotes first is wrong, so
-        # insert them right after the last block of their own column
-        left_fn = sorted([l for l in footnote_like if gcut is None or l.cx < gcut], key=lambda l: l.y0)
-        right_fn = sorted([l for l in footnote_like if gcut is not None and l.cx >= gcut], key=lambda l: l.y0)
-        if gcut is None:
-            ordered_lines.extend(left_fn)
-        else:
-            # find index after the last left-column line
-            idx_left_end = max((i for i, l in enumerate(ordered_lines) if l.cx < gcut), default=-1) + 1
-            ordered_lines = ordered_lines[:idx_left_end] + left_fn + ordered_lines[idx_left_end:] + right_fn
-
-    # merge line fragments that share a baseline and are horizontally adjacent (label + value on one row)
-    ordered_lines = _merge_same_baseline(ordered_lines)
+        cuts = next((band[3] for band in reversed(bands) if band[3]), ())
+        for column in range(len(cuts) + 1):
+            notes = [l for l in footnote_like if _column_index(l, cuts) == column]
+            index = max((i for i, l in enumerate(ordered_lines) if _column_index(l, cuts) == column),
+                        default=len(ordered_lines) - 1) + 1
+            ordered_lines[index:index] = _merge_same_baseline(_order_column_lines(notes))
     # classify in reading order, tracking whether we are inside the reference list
     pre: List[Tuple[str, Line]] = []
     for l in hf_lines:
@@ -1550,9 +1638,11 @@ def build_page_blocks(pno: int, lines: List[Line], tables: List[dict], page_w: f
         l.meta["isolated_section"] = gap_before and gap_after and len(t.split()) <= 12
         middle = (l.x0 + l.x1) / 2
         justified_as_display = abs(middle - page_w / 2) < page_w * 0.13
-        for y0, y1, _, cut in bands:
-            if cut is not None and y0 <= l.cy <= y1:
-                column_middle = cut / 2 if l.cx < cut else (cut + page_w) / 2
+        for y0, y1, _, cuts in bands:
+            if cuts and y0 <= l.cy <= y1:
+                edges = (0, *cuts, page_w)
+                column = _column_index(l, cuts)
+                column_middle = (edges[column] + edges[column + 1]) / 2
                 justified_as_display |= abs(middle - column_middle) < page_w * 0.09
                 break
         l.meta["display_math"] = justified_as_display and (gap_before or gap_after)
@@ -1643,11 +1733,9 @@ def build_page_blocks(pno: int, lines: List[Line], tables: List[dict], page_w: f
 
 
 def _same_band(a: Line, b: Line, bands) -> bool:
-    for (y0, y1, _ls, cut) in bands:
+    for y0, y1, _, cuts in bands:
         if y0 <= a.cy < y1 and y0 <= b.cy < y1:
-            if cut is None:
-                return True
-            return (a.cx < cut) == (b.cx < cut)
+            return _column_index(a, cuts) == _column_index(b, cuts)
     return False
 
 
@@ -2241,7 +2329,7 @@ def build_section_tree(blocks: List[Block]) -> List[dict]:
     ancestors = {}
     from review import meaningful_heading
     for block in blocks:
-        if block.kind == "heading" and not meaningful_heading(block.meta.get("title", block.text)):
+        if block.kind == "heading" and not meaningful_heading(block.meta.get("title", block.text), block.number):
             block.kind = "paragraph"
         if block.kind in ("heading", "title"):
             if (stack and not block.number and block.kind == "heading" and not COMMON_HEADING.fullmatch(block.text)
@@ -2278,6 +2366,35 @@ def build_section_tree(blocks: List[Block]) -> List[dict]:
             block.parent = stack[-1]["id"]
             stack[-1]["block_ids"].append(block.bid)
     return outline
+
+
+def reference_records(blocks: Sequence[Block]) -> List[dict]:
+    """Keep a wrapped numbered citation together while retaining each source block."""
+    records = []
+    previous = None
+    for block in blocks:
+        if block.kind in ("header", "footer", "page_number", "margin_text"):
+            continue
+        if block.kind != "reference":
+            previous = None
+            continue
+        marker = REF_RE.match(block.text)
+        column_break = (previous is not None and block.page == previous.page
+                        and block.bbox[0] > previous.bbox[0] + 25 and block.cy < previous.cy - 25)
+        page_break = previous is not None and block.page == previous.page + 1 and block.cy < previous.cy - 25
+        if (not marker and previous is not None and records[-1].get("number") and (column_break or page_break)
+                and (not previous.text.rstrip().endswith((".", ")", "]"))
+                     or re.match(r"(?:https?://|doi\s*:)", block.text, re.I))):
+            records[-1]["text"] = join_lines([records[-1]["text"], block.text])
+            records[-1].setdefault("supporting_blocks", []).append(block.bid)
+        else:
+            bbox = None if block.meta.get("geometry") == "unknown" else [round(v, 2) for v in block.bbox]
+            record = {"id": block.bid, "page": block.page, "text": block.text, "bbox": bbox}
+            if marker:
+                record["number"] = next(num for num in marker.groups() if num is not None)
+            records.append(record)
+        previous = block
+    return records
 
 
 def stitch_cross_page(blocks: List[Block]) -> None:
@@ -2531,7 +2648,7 @@ def parse_document(pdf_path: str, out_dir: str, lang: str = "eng", ocr: str = "a
 
     # metadata: title/authors/abstract/keywords/doi
     doc_meta = extract_doc_metadata(blocks)
-    refs = [b for b in blocks if b.kind == "reference"]
+    refs = reference_records(blocks)
     doc_meta["reference_count"] = len(refs) if refs or any(REFERENCE_HEADING.fullmatch(b.text) for b in blocks) else None
     doc_meta["doi"] = doc_meta.get("doi") or find_doi(blocks)
 
@@ -2592,7 +2709,7 @@ def parse_document(pdf_path: str, out_dir: str, lang: str = "eng", ocr: str = "a
                       for b in block_records if b["type"] == "equation"],
         "headers_footers": [{"id": b.bid, "page": b.page, "type": b.kind, "text": b.text} for b in blocks if b.kind in ("header", "footer", "page_number")],
         "footnotes": [{"id": b.bid, "page": b.page, "text": b.text, "bbox": block_boxes[b.bid]} for b in blocks if b.kind == "footnote"],
-        "references": [{"id": b.bid, "page": b.page, "text": b.text, "bbox": block_boxes[b.bid]} for b in blocks if b.kind == "reference"],
+        "references": refs,
     }
     if questions:
         result["answers"] = answer_questions(result, questions)

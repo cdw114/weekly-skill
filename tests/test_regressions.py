@@ -22,13 +22,66 @@ import run_case
 
 
 class DocumentStructureTests(unittest.TestCase):
+    def test_reviewed_table_bold_spans_render_without_changing_cell_text(self):
+        cell = {"row": 1, "col": 0, "text": "50, 70, 100", "bold_ranges": [[0, 2], [8, 11]]}
+        table = {"grid": [["Pressure"], [cell["text"]]],
+                 "cells": [{"row": 0, "col": 0, "text": "Pressure"}, cell]}
+        self.assertIn("| **50**, 70, **100** |", parser.table_to_markdown(table))
+        self.assertIn("<td><strong>50</strong>, 70, <strong>100</strong></td>", parser.table_to_html(table))
+        self.assertEqual(table["grid"][1][0], "50, 70, 100")
+
     def test_narrow_gutter_and_inline_figure_reference(self):
         lines = [parser.Line("Continuous prose", (x, 40+i*12, x+210, 50+i*12), 10, "plain",
                              False, False, 1) for i in range(20) for x in (40, 254)]
         bands, columns = parser._column_regions(lines, 500, 700, 0, 700)
         self.assertEqual(columns, 2)
-        self.assertTrue(any(cut is not None for _, _, _, cut in bands))
+        self.assertTrue(any(cuts for _, _, _, cuts in bands))
         self.assertIsNone(parser.caption_match("Figure 2 (left panel) shows the measured data."))
+
+    def test_spanning_caption_keeps_three_body_columns_separate(self):
+        lines = [parser.Line("A caption spans part of the body gutter", (x, y, x + 250, y + 8),
+                             8, "plain", False, False, 2, block_no=col)
+                 for y in range(50, 110, 10) for col, x in enumerate((35, 303))]
+        for col, (x, label) in enumerate(((35, "left"), (215, "middle"), (395, "right")), 2):
+            lines.extend(parser.Line(f"This {label} paragraph carries the next sentence.",
+                                     (x, y, x + 164, y + 10), 10, "plain", False, False, 2, block_no=col)
+                         for y in range(130, 250, 12))
+        hf = {"top_texts": set(), "bottom_texts": set(), "top_limit": 0, "bottom_limit": 700}
+        blocks, info = parser.build_page_blocks(2, lines, [], 600, 700, hf, 10)
+        self.assertEqual(info["columns"], 3)
+        prose = [b.text for b in blocks if "carries the next sentence" in b.text]
+        self.assertEqual([text.split()[1] for text in prose], ["left", "middle", "right"])
+        for text, label in zip(prose, ("left", "middle", "right")):
+            self.assertEqual(text.count(f"This {label} paragraph"), 10)
+
+    def test_unencoded_word_space_uses_character_geometry(self):
+        text = "WeatherForecasts(ECMWF)"
+        chars = []
+        x = 0
+        for i, char in enumerate(text):
+            if i in (len("Weather"), len("WeatherForecasts")):
+                x += 1.2
+            chars.append({"c": char, "bbox": (x, 0, x + 5, 9)})
+            x += 5
+        span = {"chars": chars, "size": 9}
+        self.assertEqual(parser._span_text(span, True), "Weather Forecasts (ECMWF)")
+        self.assertEqual(parser._span_text(span, False), text)
+
+    def test_numbered_reference_continuation_keeps_both_sources(self):
+        hf = {"top_texts": set(), "bottom_texts": set()}
+        heading = parser.Line("REFERENCES AND NOTES", (30, 100, 180, 110), 10, "plain", True, False, 2)
+        date = parser.Line("22 December 2023", (100, 733, 160, 741), 7, "plain", False, False, 2)
+        self.assertEqual(parser.classify_line(heading, 10, 756, hf), "heading")
+        self.assertEqual(parser.classify_line(date, 10, 756, hf, in_refs=True), "footer")
+        blocks = [parser.Block("a", "reference", 2, (215, 608, 364, 630), text="35. Publisher Centre for"),
+                  parser.Block("date", "footer", 2, date.bbox, text=date.text),
+                  parser.Block("b", "reference", 2, (403, 50, 548, 65), text="Weather Forecasts, 2014)."),
+                  parser.Block("c", "reference", 2, (393, 70, 550, 85), text="36. Next reference.")]
+        refs = parser.reference_records(blocks)
+        self.assertEqual([r["number"] for r in refs], ["35", "36"])
+        self.assertEqual(refs[0]["id"], "a")
+        self.assertEqual(refs[0]["supporting_blocks"], ["b"])
+        self.assertEqual(refs[0]["text"], "35. Publisher Centre for Weather Forecasts, 2014).")
 
     def test_detached_damaged_equation_label_keeps_formula_crop_bounds(self):
         formula = parser.Block("p1-b1", "equation", 1, (50, 100, 250, 130), text="ds² = f / r")
