@@ -89,7 +89,7 @@
 - `extract_doc_metadata`：title / authors / affiliations / abstract / keywords（`Keywords:`/`Index Terms`/`关键词`）/ doi / reference_count。
 
 ## 9. 问答（`answer_questions`）
-- 检索正文块和带表头、单元格坐标的表格行。中文按字，英文和模型名按词，`BERT_LARGE` 与 `BERT LARGE` 可匹配。问题指明单个表号且已提取该表时，优先检索对应表格行。
+- 检索正文块和带表头、单元格坐标的表格行。中文按字，英文和模型名按词，同一标识符中的下划线可与空格匹配。问题指明单个表号且已提取该表时，优先检索对应表格行。
 - 打分：TF-IDF（块内 tf，文档 df）+ **bigram 短语命中 ×2**。
 - 句级选择：top-3 块内按句切分，`命中词占比 + 0.3·bigram + 数字问题含数字句 +0.15 − 长度惩罚` → `answer`；记录 `answer_block`。
 - 保存选中句子或表格行所属的真实块。较强的结果仍是 `candidate`。弱匹配、缺坐标和低置信 OCR 结果标 `uncertain`。无命中保留 `not_found`，由 Agent 依据原页确认数值、单位、表头和适用条件后更新结论。

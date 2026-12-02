@@ -414,19 +414,26 @@ def restore_display_math(page, lines):
     chars = {(tuple(round(v, 2) for v in s["bbox"]), s["font"]): s["chars"]
              for b in raw["blocks"] for line in b.get("lines", []) for s in line["spans"]}
     used, replacements = set(), {}
-    for seed in lines:
-        if id(seed) in used or not re.search(r"\b(?:erf|tanh)\b", seed.text):
-            continue
-        def math_fragment(line):
-            words = re.findall(r"[A-Za-z]{3,}", line.text)
-            return (len(words) <= 4 and all(w.lower() in ("gelu", "erf", "tanh") for w in words)
-                    and abs(line.meta.get("direction", (1, 0))[1]) < 0.1)
+    def math_fragment(line):
+        if abs(line.meta.get("direction", (1, 0))[1]) >= 0.1:
+            return False
+        text = line.text.strip()
+        # Function names are identifiers before parentheses. Other long words
+        # generally belong to a nearby sentence rather than a displayed formula.
+        body = re.sub(r"[A-Za-z]{2,}\s*(?=\()", "f", text)
+        return (len(text) <= 160 and not re.search(r"[A-Za-z]{3,}|[\u3400-\u9fff]{2,}", body)
+                and bool(re.search(r"[\w=≈≤≥∑∫√+−*/()[\]{}]", body)))
 
-        if not math_fragment(seed):
+    for seed in lines:
+        if id(seed) in used or not math_fragment(seed):
+            continue
+        if not any(seed.x0 - seed.size <= bar.x1 and bar.x0 <= seed.x1 + seed.size
+                   and seed.y0 - seed.size <= bar.y0 <= seed.y1 + seed.size for bar in bars):
             continue
         group = [line for line in lines if id(line) not in used and math_fragment(line)
                  and seed.y0 - seed.size * 1.4 <= line.y0 <= seed.y1 + seed.size * 0.8
-                 and line.x0 >= page.rect.width * 0.15 and line.x1 <= page.rect.width * 0.9]
+                 and (line.block_no == seed.block_no or
+                      (line.x0 <= seed.x1 + 2 * seed.size and line.x1 >= seed.x0 - 2 * seed.size))]
         atoms = []
         for line in group:
             for span in line.spans:
@@ -440,7 +447,7 @@ def restore_display_math(page, lines):
         if not atoms:
             continue
         base_size = seed.size
-        baseline = max(a["bbox"][3] for a in atoms if a["size"] >= base_size * 0.85)
+        baseline = max((a["bbox"][3] for a in atoms if a["size"] >= base_size * 0.85), default=seed.y1)
         for a in atoms:
             if a["size"] < base_size * 0.82 and a["bbox"][3] < baseline - base_size * 0.25:
                 a["text"] = a["text"].translate(str.maketrans(SUP_MAP))
@@ -2849,9 +2856,6 @@ COMPOUND_SPLIT = {"runtime": "run time", "runtimeerror": "run time", "dataset": 
 
 def _tokens(s: str) -> List[str]:
     s = s.lower().replace("_", " ")
-    s = re.sub(r"[μµ]\s*=", " mean mu = ", s)
-    s = re.sub(r"σ\s*=", " standard deviation sigma = ", s)
-    s = s.replace("α", " alpha ").replace("σ", " sigma ")
     for k, v in COMPOUND_SPLIT.items():
         s = s.replace(k, v)
     # Use the same tokens for an English identifier in a Chinese question and an English table.
@@ -2959,18 +2963,12 @@ def answer_questions(doc: dict, questions: List[str]) -> List[dict]:
         scoped = [(b, toks) for b, toks in corpus if b["id"] in scope] if scope else []
         search = named_rows or source_rows or source_figures or scoped or corpus
         if not targets and re.search(r"\bapproxim\w*\b|近似", q, re.I):
-            known_functions = {"tanh", "sigmoid", "erf", "logistic"}
-            requested = known_functions.intersection(qt)
             candidates = []
             for lead, members, text in groups:
                 if scope and lead["id"] not in scope:
                     continue
-                math_tokens = set(_tokens(text))
-                if "σ" in text:
-                    math_tokens.add("sigmoid")
-                if requested <= math_tokens:
-                    candidates.append(({**lead, "text": text, "formula_sources": members},
-                                       _tokens(lead["text"] + " " + text) + sorted(math_tokens)))
+                candidates.append(({**lead, "text": text, "formula_sources": members},
+                                   _tokens(lead["text"] + " " + text)))
             if candidates:
                 search = candidates
         qt_bigrams = [" ".join(pair) for pair in zip(qt, qt[1:])]
