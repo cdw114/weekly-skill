@@ -155,7 +155,10 @@ def collect_questions(case: dict, task_md: Optional[str], explicit: Optional[str
         add_items(case.get(key))
     if task_md and os.path.isfile(task_md):
         txt = Path(task_md).read_text(encoding="utf-8-sig", errors="replace")
-        marker = re.compile(r"^\s*(?:[-*+]\s+|[（(]\d+[）)]\s*|\d+[.)、．]\s*)(.+[?？])\s*$")
+        marker = re.compile(
+            r"^\s*(?:[-*+]\s+|[（(]\d+[）)]\s*|\d+[.)、．]\s*|(?:Q|问题)\s*\d+\s*[:：.)、]\s*)(.+[?？])\s*$",
+            re.IGNORECASE,
+        )
         fence = None
         for line in txt.splitlines():
             delimiter = re.match(r"^\s*(`{3,}|~{3,})", line)
@@ -372,7 +375,11 @@ def _validate(case, args, case_available):
         if (status.get("state") == "partial" and status.get("reason") in REVIEW_REASONS
             and not unfinished_questions(questions) and not pending):
             status["state"] = "success"
-    errors = contract_errors(case, result, out_dir) + evidence_errors(case, result, out_dir)
+    quote_review = []
+    errors = contract_errors(case, result, out_dir) + evidence_errors(case, result, out_dir, quote_review)
+    import visual_evidence
+    visual_errors,visual_review = visual_evidence.inspect(result,out_dir)
+    errors.extend(visual_errors)
     import delivery
     import review
     errors.extend(review.numeric_errors(result))
@@ -383,13 +390,21 @@ def _validate(case, args, case_available):
         present = {q["question"] for q in questions if isinstance(q, dict) and isinstance(q.get("question"), str)}
         errors.extend(f"result.questions: missing question {q!r}" for q in expected if q not in present)
     if args.finalize and isinstance(status, dict):
-        if status.get("state") == "success" and (errors or pending):
+        if quote_review:
+            result["uncertainty"]["source_quote_review"] = quote_review
+        else:
+            result["uncertainty"].pop("source_quote_review", None)
+        if visual_review:
+            result["uncertainty"]["visual_review"] = visual_review
+        else:
+            result["uncertainty"].pop("visual_review",None)
+        if status.get("state") == "success" and (errors or pending or quote_review or visual_review):
             status.update(state="partial", reason="output contract requires review")
         elif status.get("state") == "success":
             status["reason"] = None
         with tempfile.TemporaryDirectory(dir=out_dir, prefix=".finalize-") as staging:
             stage = Path(staging)
-            for name in ("document.json", "document.md", "tables", "pages", "equations",
+            for name in ("document.json", "document.md", "tables", "pages", "equations", "page-images",
                          "initial-document.json", "initial-document.md"):
                 source = Path(out_dir)/name
                 if source.is_file():
@@ -401,10 +416,12 @@ def _validate(case, args, case_available):
                 write_result(out_dir, result)
     if pending and isinstance(status, dict) and status.get("state") == "success":
         errors.extend(f"{item['field']}: {item['message']}" for item in pending)
-    print(json.dumps({"valid": not errors, "state": status.get("state") if isinstance(status, dict) else None,
+    print(json.dumps({"valid": not errors and not quote_review and not visual_review, "state": status.get("state") if isinstance(status, dict) else None,
+                      **({"visual_review": visual_review} if visual_review else {}),
+                      **({"source_quote_review": quote_review} if quote_review else {}),
                       "errors": errors[:20], "error_count": len(errors), "content_review_count": len(pending),
                       "content_review": pending[:8]}, ensure_ascii=False))
-    return int(bool(errors))
+    return int(bool(errors or quote_review or visual_review))
 
 
 @contextmanager
@@ -430,7 +447,7 @@ def _output_lock(out_dir):
 def _replace_artifacts(stage, out_dir):
     """Stage the managed files on the destination volume and roll back a failed publish."""
     out = Path(out_dir)
-    names = ("document.json", "document.md", "tables", "pages", "equations",
+    names = ("document.json", "document.md", "tables", "pages", "equations", "page-images",
              "initial-document.json", "initial-document.md")
     with tempfile.TemporaryDirectory(dir=out, prefix=".publish-") as temp:
         incoming = Path(temp) / "incoming"
@@ -490,8 +507,15 @@ def _run_case(args, case, started, keep_previous, case_available):
         if keep_previous and parsed["status"]["state"] == "failed":
             _log(f"Retry failed: {parsed['status']['reason']}. Previous result and files were kept.")
             return 1
+        images = []
+        if args.page_images:
+            import visual_evidence
+            images = visual_evidence.render(pdf,[p["page"] for p in parsed["pages"]],Path(temp)/"page-images",args.password)
         with _replace_artifacts(Path(temp), args.out):
             result = build_result(case, args.case, parsed, args.out, started)
+            if images:
+                result["evidence"]["page_images"] = images
+                result["evidence"]["artifacts"]["page_images_dir"] = "page-images"
             result["runtime"]["case_required"] = case_available
             write_result(args.out, result)
     _log(f"PDF: {pdf}")
@@ -512,6 +536,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--ocr", default="auto", choices=["auto", "off", "tesseract", "rapidocr", "paddleocr", "ocr-tool"])
     ap.add_argument("--dpi", type=int, default=200)
     ap.add_argument("--pages", help="One-based page range, for example 1-3,5")
+    ap.add_argument("--page-images",action="store_true",help="Export colour PNGs of the selected physical pages for figure inspection")
     ap.add_argument("--password")
     ap.add_argument("--max-seconds", type=float, default=800.0, help="Case time budget including OCR and layout")
     final = ap.add_mutually_exclusive_group()
@@ -554,6 +579,8 @@ def _execute(args, explicit_case, checking, start):
             if not isinstance(case, dict):
                 case = {}
                 raise ValueError("case.json must be an object")
+            if isinstance(case.get("content"), dict):
+                case = {**case, **case["content"]}
         elif (checking and explicit_case) or not (checking or args.pdf):
             raise FileNotFoundError(f"case file not found: {args.case}")
         if checking:

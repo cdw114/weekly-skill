@@ -3,6 +3,34 @@ import unittest
 import review
 
 class ReviewTests(unittest.TestCase):
+    def test_length_conversion_keeps_units_and_source_together(self):
+        quote = "Trial A had a thickness of 0.50 mm."
+        operand = {"value": "0.50", "source_block": "a", "quote": quote}
+        check = {"statement": "0.50 mm × 1,000 = 500 µm", "source_blocks": ["a"],
+                 "calculation": {"operation": "unit_conversion", "operands": [operand],
+                                 "from_unit": "mm", "to_unit": "µm", "result": "500"}}
+        blocks = {"a": {"text": quote}}
+        self.assertTrue(review.length_conversion(check, blocks))
+        check["calculation"]["from_unit"] = "cm"
+        self.assertFalse(review.length_conversion(check, blocks))
+        check["calculation"]["from_unit"] = "mm"
+        check["statement"] = "0.50 mm × 1,000 = 500 nm"
+        self.assertFalse(review.length_conversion(check, blocks))
+
+    def test_derived_percentage_difference_checks_both_blocks(self):
+        from review import percentage_difference
+        a = {"value": "61%", "source_block": "b", "quote": "Yield was 61%."}
+        b = {"value": "49%", "source_block": "a", "quote": "Yield was 49%."}
+        check = {"statement": "61% - 49% = 12 percentage points", "source_blocks": ["a", "b"],
+                 "calculation": {"operation": "difference", "operands": [a, b], "result": "12 percentage points"}}
+        blocks = {"a": {"text": b["quote"]}, "b": {"text": a["quote"]}}
+        self.assertTrue(percentage_difference(check, blocks))
+        check["calculation"]["result"] = "11 percentage points"
+        self.assertFalse(percentage_difference(check, blocks))
+        check["calculation"]["result"] = "12 percentage points"
+        b["source_block"] = "b"
+        self.assertFalse(percentage_difference(check, blocks))
+
     def test_formula_canonicalization_preserves_source_and_is_idempotent(self):
         r={"result":{"equations":[{"text":"broken","latex":r"x^2","status":"verified"}]}}
         review.canonicalize(r); review.canonicalize(r)

@@ -4,7 +4,11 @@ from __future__ import annotations
 import json
 import math
 import re
+import unicodedata
 from pathlib import Path
+
+from review import equation_condition_issues
+from quote_source import OriginalText, opaque_difference
 
 
 BASE_FIELDS = {"case_id", "status", "result", "evidence", "uncertainty"}
@@ -308,6 +312,10 @@ def content_review(case, result):
             if a == c and int(b) <= int(d) <= int(b) + 30:
                 requested.update(f"{a}.{i}" for i in range(int(b), int(d)+1))
     equations = {str(e.get("tag")): e for e in body.get("equations", []) if isinstance(e, dict)}
+    for equation in body.get("equations", []):
+        if isinstance(equation, dict) and "condition_checks" in equation:
+            for message, anchor in equation_condition_issues(equation, blocks):
+                flag("equations", message, anchor, equation.get("page"))
     for number in sorted(requested):
         eq = equations.get(number)
         if not eq:
@@ -399,6 +407,65 @@ def _selected_sources(question, anchors):
     return sources
 
 
+def _quote_text(text):
+    # Normalize layout spacing and typographic ligatures, preserving mathematical symbols.
+    ligatures = str.maketrans({"ﬀ":"ff","ﬁ":"fi","ﬂ":"fl","ﬃ":"ffi","ﬄ":"ffl"})
+    return " ".join(unicodedata.normalize("NFC", text).translate(ligatures).split())
+
+
+def _quote_errors(question, blocks, sources, original, review_queue):
+    if "source_quotes" not in question:
+        return []
+    field = f"Question {question.get('question', '')!r}: source_quotes"
+    quotes = question["source_quotes"]
+    if not isinstance(quotes, list) or not quotes:
+        return [f"{field} must be a nonempty list of physical-page quotations"]
+    selected = {b["id"] for b in sources}
+    errors = []
+    for index, item in enumerate(quotes, 1):
+        label = f"{field}[{index}]"
+        if not isinstance(item, dict) or type(item.get("page")) is not int or item["page"] < 1 or not isinstance(item.get("quote"), str) or not item["quote"].strip():
+            errors.append(f"{label}: supply physical page and original quote")
+            continue
+        phrase = _quote_text(item["quote"])
+        page = item["page"]
+        matches = [(p,b) for p,b,t in blocks if phrase in t]
+        raw_blocks = []
+        if not any(p == page and b in selected for p,b in matches):
+            words = phrase.split()
+            head,tail = " ".join(words[:3])," ".join(words[-3:])
+            raw_blocks = [(b,_quote_text(original.text(b))) for p,b,t in blocks if p == page
+                          and (b in selected or head in t or tail in t)]
+            matches.extend((page,b) for b,raw in raw_blocks if phrase in raw and (page,b) not in matches)
+        if any(p == page and b in selected for p,b in matches):
+            continue
+        if matches:
+            locations = ", ".join(f"p.{p} {b}" for p,b in matches[:6])
+            kind = "unique exact match" if len(matches) == 1 else f"{len(matches)} possible blocks"
+            errors.append(f"{label}: no match in selected blocks on p.{page}; {kind}: {locations}")
+            continue
+        words = phrase.split()
+        hints = set()
+        if len(words) >= 6:
+            heads = [(p,b,t) for p,b,t in blocks if " ".join(words[:3]) in t]
+            tails = [(p,b,t) for p,b,t in blocks if " ".join(words[-3:]) in t]
+            for p,b,t in heads:
+                for q,c,u in tails:
+                    if q == p+1 and any(t.endswith(" ".join(words[:i])) and u.startswith(" ".join(words[i:])) for i in range(3,len(words)-2)):
+                        hints.add(f"p.{p} {b} + p.{q} {c}")
+        message = "no exact match in the parsed source blocks"
+        if hints:
+            message += "; possible page break: " + ", ".join(sorted(hints)[:6]) + "; cite each part separately"
+        else:
+            uncertain = [b for b,raw in raw_blocks if opaque_difference(phrase,raw)]
+            if uncertain:
+                review_queue.append({"field":label,"page":page,"blocks":uncertain,
+                                     "reason":"Original PDF text layer uses opaque font glyphs here. Compare the rendered source and record the physical-page evidence."})
+                continue
+        errors.append(f"{label}: {message}")
+    return errors
+
+
 def complete_verified_answers(result, questions):
     """Resolve a reviewer-selected block to a verifiable source and synchronize projected answers."""
     evidence = result.get("evidence")
@@ -432,7 +499,7 @@ def complete_verified_answers(result, questions):
             result[name] = questions
 
 
-def evidence_errors(case, result, out_dir):
+def evidence_errors(case, result, out_dir, quote_review=None):
     expected = next((case[key] for key in ("case_id", "id", "name") if case.get(key) is not None), None)
     errors = []
     if expected is not None and result.get("case_id") != expected:
@@ -457,6 +524,7 @@ def evidence_errors(case, result, out_dir):
         if path is not None and (not isinstance(path, str) or not _artifact_exists(path, out_dir, name.endswith("_dir"))):
             errors.append(f"evidence.artifacts.{name}: missing or outside the output directory ({path!r})")
     document_json = artifacts.get("document_json")
+    extracted = {}
     input_info = result.get("input")
     expected_hash = input_info.get("sha256") if isinstance(input_info, dict) else None
     if expected_hash and isinstance(document_json, str) and _artifact_exists(document_json, out_dir):
@@ -481,6 +549,26 @@ def evidence_errors(case, result, out_dir):
     if not isinstance(blocks, list) or not isinstance(questions, list):
         return errors + ["evidence.block_index and result.questions must be arrays"]
     anchors = {b["id"]: b for b in blocks if isinstance(b, dict) and isinstance(b.get("id"), str)}
+    quote_blocks = []
+    if any(isinstance(q, dict) and "source_quotes" in q for q in questions):
+        if not extracted and isinstance(document_json, str) and _artifact_exists(document_json, out_dir):
+            extracted = _artifact_object(document_json, out_dir, errors)
+        # The compact result index truncates text. Read full blocks from the document artifact.
+        extracted_blocks = extracted.get("blocks")
+        if not isinstance(extracted_blocks,list):
+            extracted_blocks = []
+        quote_blocks = [(b["page"], b["id"], _quote_text(b["text"])) for b in extracted_blocks
+                        if isinstance(b, dict) and isinstance(b.get("id"),str) and b["id"] in anchors
+                        and type(b.get("page")) is int and b["page"] == anchors[b["id"]].get("page")
+                        and _valid_box(b.get("bbox")) and b["bbox"] == anchors[b["id"]].get("bbox")
+                        and isinstance(b.get("text"), str)]
+        queue = [] if quote_review is None else quote_review
+        with OriginalText(extracted.get("input"),extracted_blocks) as original:
+            for q in questions:
+                if isinstance(q,dict) and q.get("status") in ("found","verified") and "source_quotes" in q:
+                    errors.extend(_quote_errors(q,quote_blocks,_selected_sources(q,anchors),original,queue))
+        if quote_review is None:
+            errors.extend(f"{entry['field']}: {entry['reason']}" for entry in queue)
     specs = field_specs(case)
     targets = set()
     for name in ANSWER_ALIASES:

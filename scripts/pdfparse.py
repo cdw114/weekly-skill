@@ -1816,15 +1816,19 @@ def label_front_matter(blocks: List[Block], body_size: float, page_h: float) -> 
                 and not MARGIN_IDENTIFIER.match(txt)):
             continue
         words = txt.split()
+        sentence_end = txt.endswith(("。", "?", "？", "!", "！")) or (
+            txt.endswith(".") and not re.search(r"\b(?:[A-Z]|Jr|Sr)\.$", txt)
+        )
         if AFFIL_RE.search(txt) or affiliation_mark.search(txt):
             block.kind = "affiliation"
-        elif len(words) <= 25 and not txt.endswith(".") and (
+        elif len(words) <= 25 and not sentence_end and (
             re.search(r"[*∗†‡§]", txt) or (block.bbox[1] < affiliations_top and (
                 "," in txt or " and " in txt.lower() or len(words) <= 8
             ))
         ):
             block.kind = "authors"
-        elif block.bbox[1] < affiliations_top and block.bbox[1] - author_start < 42 and len(words) <= 12:
+        elif (not sentence_end and block.bbox[1] < affiliations_top
+              and block.bbox[1] - author_start < 42 and len(words) <= 12):
             block.kind = "authors"
     in_abstract = False
     abstract_region = None
